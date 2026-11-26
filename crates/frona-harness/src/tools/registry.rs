@@ -29,7 +29,60 @@ pub(super) fn validate_name(name: &str) -> Result<(), ToolRegistrationError> {
 
 struct RegisteredTool<'a> {
     definition: ToolDefinition,
-    tool: Box<dyn Tool + 'a>,
+    tool: Instance<'a>,
+}
+
+enum Instance<'a> {
+    Local(Box<dyn Tool + 'a>),
+    Shared(SharedInstance),
+}
+
+impl<'a> Instance<'a> {
+    fn as_mut(&mut self) -> &mut (dyn Tool + 'a) {
+        match self {
+            Self::Local(tool) => tool.as_mut(),
+            Self::Shared(tool) => tool,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SharedInstance {
+    definition: ToolDefinition,
+    tool: std::sync::Arc<tokio::sync::Mutex<Box<dyn Tool>>>,
+}
+
+#[async_trait::async_trait]
+impl Tool for SharedInstance {
+    fn definition(&self) -> &ToolDefinition {
+        &self.definition
+    }
+
+    async fn call(
+        &mut self,
+        args: serde_json::Value,
+        ctx: &super::ToolContext<'_>,
+    ) -> super::ToolResult {
+        self.tool.lock().await.call(args, ctx).await
+    }
+}
+
+impl ToolRegistry<'static> {
+    /// Share an owned registration with an invocation that can outlive this registry.
+    /// Concurrent calls to one mutable tool retain its original serialized semantics.
+    pub fn owned_instance(&mut self, name: &str) -> Option<Box<dyn Tool>> {
+        let (key, mut entry) = self.tools.remove_entry(name)?;
+        let shared = match entry.tool {
+            Instance::Local(tool) => SharedInstance {
+                definition: entry.definition.clone(),
+                tool: std::sync::Arc::new(tokio::sync::Mutex::new(tool)),
+            },
+            Instance::Shared(tool) => tool,
+        };
+        entry.tool = Instance::Shared(shared.clone());
+        self.tools.insert(key, entry);
+        Some(Box::new(shared))
+    }
 }
 
 /// Registration only. The execution layer resolves proposed calls, checks
@@ -58,7 +111,7 @@ impl<'a> ToolRegistry<'a> {
             definition.name.to_string(),
             RegisteredTool {
                 definition,
-                tool: Box::new(tool),
+                tool: Instance::Local(Box::new(tool)),
             },
         );
         Ok(())

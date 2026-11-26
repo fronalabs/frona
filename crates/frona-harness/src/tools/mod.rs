@@ -7,6 +7,10 @@
 pub(crate) mod annotated;
 mod context;
 mod dispatch;
+mod executions;
+pub use executions::{
+    ManagedToolCall, ManagedToolControl, ToolExecutionError, ToolExecutions, ToolWait,
+};
 pub mod files;
 mod hook;
 mod registry;

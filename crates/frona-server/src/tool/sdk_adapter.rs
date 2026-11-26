@@ -22,20 +22,21 @@ use crate::{
 /// Bind one advertised runtime tool function and its real context. Output
 /// mapping is deliberately explicit: HITL/task/attachment/system-prompt effects
 /// belong to the runtime integration and must not silently become plain text.
-pub struct AgentToolAdapter<'a, F> {
-    tool: &'a dyn AgentTool,
-    context: &'a InferenceContext,
+pub struct AgentToolAdapter<F, T, C> {
+    tool: T,
+    context: C,
     definition: ToolDefinition,
     map_output: F,
 }
 
-impl<'a, F: FnMut(ToolOutput) -> ToolResult + Send> AgentToolAdapter<'a, F> {
-    pub fn new(
-        tool: &'a dyn AgentTool,
-        context: &'a InferenceContext,
-        name: &str,
-        map_output: F,
-    ) -> Result<Self, AppError> {
+impl<F, T, C> AgentToolAdapter<F, T, C>
+where
+    F: FnMut(ToolOutput) -> ToolResult + Send,
+    T: std::ops::Deref + Send,
+    T::Target: AgentTool,
+    C: std::ops::Deref<Target = InferenceContext> + Send,
+{
+    pub fn new(tool: T, context: C, name: &str, map_output: F) -> Result<Self, AppError> {
         let definition = tool
             .definitions()
             .into_iter()
@@ -64,7 +65,13 @@ impl<'a, F: FnMut(ToolOutput) -> ToolResult + Send> AgentToolAdapter<'a, F> {
 }
 
 #[async_trait]
-impl<F: FnMut(ToolOutput) -> ToolResult + Send> Tool for AgentToolAdapter<'_, F> {
+impl<F, T, C> Tool for AgentToolAdapter<F, T, C>
+where
+    F: FnMut(ToolOutput) -> ToolResult + Send,
+    T: std::ops::Deref + Send,
+    T::Target: AgentTool,
+    C: std::ops::Deref<Target = InferenceContext> + Send,
+{
     fn definition(&self) -> &ToolDefinition {
         &self.definition
     }
@@ -72,7 +79,7 @@ impl<F: FnMut(ToolOutput) -> ToolResult + Send> Tool for AgentToolAdapter<'_, F>
     async fn call(&mut self, arguments: Value, context: &ToolContext<'_>) -> ToolResult {
         let output = self
             .tool
-            .execute_controlled(&self.definition.name, arguments, self.context, context)
+            .execute_controlled(&self.definition.name, arguments, &self.context, context)
             .await
             .map_err(legacy_error)?;
         (self.map_output)(output)

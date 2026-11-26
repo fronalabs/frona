@@ -532,6 +532,10 @@ pub struct InferenceConfig {
         description = "Maximum concurrent tool calls per response. Defaults to available CPUs clamped to 2–8. Set to 1 for sequential execution."
     )]
     pub max_concurrent_tool_calls: std::num::NonZeroUsize,
+    #[schemars(
+        description = "Maximum time to wait for a managed tool batch before returning running execution handles, in milliseconds."
+    )]
+    pub tool_max_wait_ms: u64,
     #[schemars(description = "Default max tokens when not specified by model group.")]
     pub default_max_tokens: u64,
     #[schemars(description = "Percentage of context window usage that triggers compaction.")]
@@ -545,6 +549,7 @@ impl Default for InferenceConfig {
         Self {
             max_tool_turns: 200,
             max_concurrent_tool_calls: default_tool_concurrency(),
+            tool_max_wait_ms: 30_000,
             default_max_tokens: 8192,
             compaction_trigger_pct: 80,
             history_truncation_pct: 90,

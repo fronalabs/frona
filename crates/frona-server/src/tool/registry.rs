@@ -18,6 +18,7 @@ pub enum ToolFilter {
     DenyList(&'static [&'static str]),
 }
 
+#[derive(Clone)]
 pub struct AgentToolRegistry {
     tools: HashMap<String, Arc<dyn AgentTool>>,
     tool_name_to_owner: HashMap<String, String>,

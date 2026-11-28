@@ -179,7 +179,8 @@ pub async fn run_tool_loop(
                 chat_service,
                 message_id,
                 input_token_estimate,
-                controls.execution(&cancel_token),
+                &controls,
+                &cancel_token,
             ))
             .await;
             let state = crate::inference::controls::outcome(result.as_ref());
@@ -203,19 +204,46 @@ pub async fn run_tool_loop_controlled(
     chat_service: &crate::chat::service::ChatService,
     message_id: &str,
     mut input_token_estimate: Option<frona_harness::inference::context::InputTokenEstimate>,
-    execution: frona_harness::ExecutionControl<'_>,
+    controls: &super::RuntimeControls,
+    cancellation: &CancellationToken,
 ) -> Result<ToolLoopOutcome, AppError> {
-    use crate::tool::runtime_dispatch::{RuntimeToolDispatcher, project_messages};
+    use crate::tool::runtime_dispatch::{ManagedDispatch, RuntimeToolDispatcher, project_messages};
+    let execution = controls.execution(cancellation);
+    let mut managed = ManagedDispatch {
+        manager: std::sync::Arc::new(frona_harness::tools::ToolExecutions::new(
+            model_group.inference.max_concurrent_tool_calls,
+        )),
+        control: controls.managed_tools(cancellation),
+        max_wait: std::time::Duration::from_millis(model_group.inference.tool_max_wait_ms),
+        steer: controls.steering_token(),
+    };
     use frona_harness::{Conversation, ExecutionStop};
-    let rig_tools =
+    let mut rig_tools =
         to_rig_tool_definitions(tool_registry.definitions(), tool_registry.mcp_bridge_mode());
+    if rig_tools.iter().any(|tool| tool.name.as_str() == "wait") {
+        return Err(AppError::Validation(
+            "The tool name 'wait' is reserved for polling chat executions".into(),
+        ));
+    }
+    if !rig_tools.is_empty()
+        || chat_service
+            .executions
+            .has_handles(&ctx.user.id, &active_chat(ctx)?.id)
+    {
+        rig_tools.push(crate::tool::chat_executions::wait_definition());
+    }
     let recording =
         crate::chat::service::history::MessageHistoryBinding::new(chat_service, ctx, message_id)
             .await?
             .with_events(event_tx.clone());
     let mut conversation = Conversation::from_execution(execution);
     conversation
-        .attach_history(Box::new(recording.clone().into_writer()))
+        .attach_history(Box::new(
+            recording
+                .clone()
+                .into_writer()
+                .with_executions(&managed.manager),
+        ))
         .map_err(conversation_error)?;
     conversation
         .ensure_history()
@@ -226,7 +254,7 @@ pub async fn run_tool_loop_controlled(
     let mut last_text = String::new();
     // A no-tool text answer still needs one call even with a zero exploration
     // cap; hallucinated proposals can consume bounded repair turns.
-    let turns = if tool_registry.is_empty() {
+    let turns = if rig_tools.is_empty() {
         model_group.inference.max_tool_turns.max(1)
     } else {
         model_group.inference.max_tool_turns
@@ -246,7 +274,7 @@ pub async fn run_tool_loop_controlled(
             .projected_input(&projected)
             .map_err(conversation_error)?;
         let history = chat_history.iter().cloned().chain(projected).collect();
-        let kind = if tool_registry.is_empty() {
+        let kind = if rig_tools.is_empty() {
             super::usage::InferenceKind::Text {
                 agent_id: ctx.agent.id.clone(),
                 chat_id: active_chat(ctx)?.id.clone(),
@@ -348,8 +376,10 @@ pub async fn run_tool_loop_controlled(
                 reasoning: last_reasoning,
             });
         }
-        let mut dispatcher =
-            RuntimeToolDispatcher::new(recording.clone(), tool_registry, ctx).await?;
+        managed.steer = controls.steering_token();
+        let mut dispatcher = RuntimeToolDispatcher::new(recording.clone(), tool_registry, ctx)
+            .await?
+            .with_managed(&managed);
         let mut pending = Vec::new();
         let mut task_event = None;
         let mut prompts = Vec::new();
@@ -382,6 +412,7 @@ pub async fn run_tool_loop_controlled(
                 .await;
             }
         };
+        controls.finish_tool_wait(&managed.steer);
         for result in results {
             crate::storage::models::extend_unique_attachments(
                 &mut all_attachments,

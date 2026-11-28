@@ -14,6 +14,7 @@ use frona_harness::inference::ModelGroup;
 
 use crate::chat::message::models::Reasoning;
 
+#[derive(Clone)]
 pub struct InferenceContext {
     pub user: User,
     pub agent: Agent,

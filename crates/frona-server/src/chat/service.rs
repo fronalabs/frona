@@ -57,6 +57,7 @@ impl ToolResolveResult {
 
 #[derive(Clone)]
 pub struct ChatService {
+    pub(crate) executions: std::sync::Arc<crate::tool::chat_executions::ChatExecutions>,
     agent_prompt_builder: AgentPromptBuilder,
     agent_context_manager: crate::agent::context::AgentContextManager,
     chat_repo: SurrealChatRepo,
@@ -100,6 +101,7 @@ impl ChatService {
             agent_context_manager.clone(),
         );
         Self {
+            executions: Default::default(),
             agent_prompt_builder,
             agent_context_manager,
             chat_repo,
@@ -364,7 +366,7 @@ impl ChatService {
         if let Some(patch) = req.metadata {
             crate::core::metadata::apply_metadata_patch(&mut msg.metadata, patch);
         }
-        let saved = self.message_repo.update(&msg).await?;
+        let saved = self.save_metadata(&msg).await?;
         self.broadcast_message_persisted(
             &saved,
             &chat,
@@ -391,28 +393,35 @@ impl ChatService {
 
     /// Keep provider turns and tool attachments when a caller saves a message
     /// snapshot captured before inference ran.
-    async fn preserve_execution_fields(&self, msg: &mut Message) -> Result<(), AppError> {
-        if let Some(current) = self.message_repo.find_by_id(&msg.id).await? {
-            msg.provider_turns = current.provider_turns;
-            if current.role == MessageRole::Agent
-                && current.status == Some(MessageStatus::Executing)
-            {
-                let mut attachments = current.attachments;
-                crate::storage::models::extend_unique_attachments(
-                    &mut attachments,
-                    &msg.attachments,
-                );
-                msg.attachments = attachments;
-            }
-        }
-        Ok(())
+    async fn update_execution_snapshot(&self, msg: &Message) -> Result<Message, AppError> {
+        let mut response = self
+            .message_repo
+            .db()
+            .query(
+                "UPDATE type::record('message', $id) CONTENT object::extend($snapshot, {
+                id: id,
+                provider_turns: provider_turns,
+                attachments: IF role = 'agent' {
+                    array::fold($snapshot.attachments, attachments ?? [], |$all, $item|
+                        IF array::any($all, |$a| $a.owner = $item.owner AND $a.path = $item.path) {
+                            $all
+                        } ELSE { array::append($all, $item) })
+                } ELSE { $snapshot.attachments }
+            }) RETURN *, meta::id(id) AS id",
+            )
+            .bind(("id", msg.id.clone()))
+            .bind(("snapshot", msg.clone()))
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        response
+            .take::<Option<Message>>(0)
+            .map_err(|e| AppError::Database(e.to_string()))?
+            .ok_or_else(|| AppError::NotFound("Message not found".into()))
     }
 
     /// Update a message and broadcast it without replacing execution records.
     pub async fn save_updated_message(&self, msg: &Message) -> Result<Message, AppError> {
-        let mut msg = msg.clone();
-        self.preserve_execution_fields(&mut msg).await?;
-        let saved = self.message_repo.update(&msg).await?;
+        let saved = self.update_execution_snapshot(msg).await?;
         if let Ok(Some(chat)) = self.chat_repo.find_by_id(&saved.chat_id).await {
             self.broadcast_message_persisted(
                 &saved,
@@ -421,6 +430,12 @@ impl ChatService {
             );
         }
         Ok(saved)
+    }
+
+    async fn save_metadata(&self, msg: &Message) -> Result<Message, AppError> {
+        self.message_repo.db().query("UPDATE type::record('message', $id) SET metadata = $metadata RETURN *, meta::id(id) AS id")
+            .bind(("id", msg.id.clone())).bind(("metadata",msg.metadata.clone())).await.map_err(|e| AppError::Database(e.to_string()))?
+            .take::<Option<Message>>(0).map_err(|e| AppError::Database(e.to_string()))?.ok_or_else(|| AppError::NotFound("Message not found".into()))
     }
 
     pub async fn patch_message_metadata(
@@ -434,7 +449,7 @@ impl ChatService {
             .await?
             .ok_or_else(|| AppError::NotFound("Message not found".into()))?;
         crate::core::metadata::apply_metadata_patch(&mut msg.metadata, patch);
-        let saved = self.message_repo.update(&msg).await?;
+        let saved = self.save_metadata(&msg).await?;
         if let Ok(Some(chat)) = self.chat_repo.find_by_id(&saved.chat_id).await {
             self.broadcast_message_persisted(
                 &saved,
@@ -1352,8 +1367,7 @@ impl ChatService {
     ) -> Result<MessageResponse, AppError> {
         msg.status = Some(MessageStatus::Completed);
         msg.error = None;
-        self.preserve_execution_fields(&mut msg).await?;
-        let updated = self.message_repo.update(&msg).await?;
+        let updated = self.update_execution_snapshot(&msg).await?;
         let chat = self.chat_repo.find_by_id(&updated.chat_id).await?;
 
         let mut response: MessageResponse = updated.clone().into();
@@ -1399,8 +1413,7 @@ impl ChatService {
     ) -> Result<MessageResponse, AppError> {
         msg.status = Some(MessageStatus::Cancelled);
         msg.error = None;
-        self.preserve_execution_fields(&mut msg).await?;
-        let updated = self.message_repo.update(&msg).await?;
+        let updated = self.update_execution_snapshot(&msg).await?;
         if let Ok(Some(chat)) = self.chat_repo.find_by_id(&updated.chat_id).await {
             self.broadcast.broadcast_entity_updated(
                 &chat.user_id,
@@ -1432,8 +1445,7 @@ impl ChatService {
     ) -> Result<MessageResponse, AppError> {
         msg.status = Some(MessageStatus::Failed);
         msg.error = Some(error.clone());
-        self.preserve_execution_fields(&mut msg).await?;
-        let updated = self.message_repo.update(&msg).await?;
+        let updated = self.update_execution_snapshot(&msg).await?;
         if let Ok(Some(chat)) = self.chat_repo.find_by_id(&updated.chat_id).await {
             self.broadcast.broadcast_entity_updated(
                 &chat.user_id,
@@ -1469,8 +1481,7 @@ impl ChatService {
         if !matches!(msg.status, Some(MessageStatus::Paused)) {
             msg.status = Some(MessageStatus::Paused);
             msg.error = None;
-            self.preserve_execution_fields(&mut msg).await?;
-            msg = self.message_repo.update(&msg).await?;
+            msg = self.update_execution_snapshot(&msg).await?;
         }
         let chat = match self.chat_repo.find_by_id(&msg.chat_id).await? {
             Some(c) => c,
@@ -1735,6 +1746,38 @@ impl ChatService {
         self.tool_call_repo.find_pending_by_chat_id(chat_id).await
     }
 
+    pub(crate) async fn callback_name(&self, poll: &ToolCall) -> Result<String, AppError> {
+        if poll.name == "wait"
+            && let Some(id) = crate::tool::str_arg(&poll.arguments, "id")
+            && let Some(origin) = self.get_tool_call(id).await?
+            && origin.chat_id == poll.chat_id
+            && serde_json::from_str::<serde_json::Value>(&origin.result).ok()
+                == Some(serde_json::json!({"status":"running","execution_id":id}))
+        {
+            return Ok(origin.name);
+        }
+        Ok(poll.name.clone())
+    }
+
+    /// Store the acknowledgement on the externally observed call, including a poll.
+    pub(crate) async fn finish_voice_tool(
+        &self,
+        id: &str,
+        result: &str,
+        success: bool,
+    ) -> Result<(), AppError> {
+        self.message_repo
+            .db()
+            .query("UPDATE type::record('tool_call', $id) SET result = $result, success = $success")
+            .bind(("success", success))
+            .bind(("id", id.to_owned()))
+            .bind(("result", result.to_owned()))
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?
+            .check()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
     pub async fn get_tool_call(&self, id: &str) -> Result<Option<ToolCall>, AppError> {
         self.tool_call_repo.find_by_id(id).await
     }

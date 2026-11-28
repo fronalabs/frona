@@ -249,9 +249,12 @@ impl ToolWait {
     pub fn resolution(&self) -> Result<crate::ActionResolution, ExecutionStop> {
         use crate::ActionResolution::{Failed, Result};
         match self {
-            Self::Running(id) => Ok(Result(super::ToolOutput::text(
-                serde_json::json!({"status":"running","execution_id":id}).to_string(),
-            ))),
+            Self::Running(id) => Ok(Result(
+                super::ToolOutput::text(
+                    serde_json::json!({"status":"running","execution_id":id}).to_string(),
+                )
+                .with_metadata(serde_json::json!({"running_execution":id})),
+            )),
             Self::Finished(outcome) => match outcome.as_ref() {
                 Ok(output) => Ok(Result(output.clone())),
                 Err(ToolError::Feedback(output)) => Ok(Failed(output.clone())),

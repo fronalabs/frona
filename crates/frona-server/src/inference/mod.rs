@@ -64,7 +64,8 @@ pub(crate) async fn inference_in_scope(
         &request.chat_service,
         &request.message_id,
         request.input_token_estimate,
-        controls.execution(&request.cancel_token),
+        controls,
+        &request.cancel_token,
     ))
     .await
 }

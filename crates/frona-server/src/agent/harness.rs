@@ -634,9 +634,12 @@ impl Harness {
             .find_chat(&te.chat_id)
             .await?
             .ok_or_else(|| AppError::NotFound(format!("chat {}", te.chat_id)))?;
+        // A wait row owns the approval and resume position. The source row
+        // identifies the registered tool that understands the approval payload.
+        let callback_name = self.chat_service.callback_name(&te).await?;
         let tool = self
             .tool_manager
-            .find_user_tool_for_resume(&chat.user_id, &te.name)
+            .find_user_tool_for_resume(&chat.user_id, &callback_name)
             .await
             .ok_or_else(|| {
                 AppError::Validation(format!(
@@ -671,7 +674,7 @@ impl Harness {
 
         let request = hitl.request.clone();
         let outcome = tool
-            .on_resume(&te.name, &request, response.clone(), &ctx)
+            .on_resume(&callback_name, &request, response.clone(), &ctx)
             .await?;
 
         let resolved_message = match outcome {

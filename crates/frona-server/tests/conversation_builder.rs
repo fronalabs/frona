@@ -501,3 +501,95 @@ async fn frozen_context_and_tool_instructions_keep_their_original_positions() {
         RigMessage::user("second tool instructions")
     );
 }
+
+#[tokio::test]
+async fn replay_pairs_finished_and_running_results_before_the_steer_and_polls() {
+    use frona::{core::repository::Repository, db::repo::tool_calls::ToolCallRepository};
+    let db = test_db().await;
+    let builder = test_builder(&db).await;
+    let a = agent_message("chat", "", Some(MessageStatus::Completed));
+    let mut steer = user_message("chat", "check errors");
+    steer.processed_content = Some("check errors\n<files>build.log</files>".into());
+    let b = agent_message("chat", "", Some(MessageStatus::Completed));
+    let mut build = tool_call("chat", &a.id, 0, "build");
+    build.result = serde_json::json!({"execution_id":build.id,"status":"running"}).to_string();
+    let mut fast = tool_call("chat", &a.id, 0, "build");
+    fast.id = format!("{}-0-0", a.id);
+    build.id = format!("{}-0-1", a.id);
+    build.provider_call_id = fast.provider_call_id.clone();
+    build.arguments = serde_json::json!({"target":"slow"});
+    build.result = serde_json::json!({"execution_id":build.id,"status":"running"}).to_string();
+    let mut poll = tool_call("chat", &b.id, 0, "wait");
+    poll.arguments = serde_json::json!({"id":build.id});
+    poll.result = build.result.clone();
+    let mut last = tool_call("chat", &b.id, 1, "wait");
+    last.arguments = poll.arguments.clone();
+    last.result = "compilation failed".into();
+    last.success = false;
+    let rows = [a.clone(), steer, b];
+    let calls = [fast.clone(), build.clone(), poll, last];
+    let mut expected = Vec::new();
+    let mut stored = rows.to_vec();
+    for (index, batch) in [&calls[0..2], &calls[2..3], &calls[3..4]]
+        .into_iter()
+        .enumerate()
+    {
+        use rig_core::message::{
+            AssistantMessage, ToolCall as ProviderCall, ToolFunction, ToolResult, ToolResultContent,
+        };
+        if index == 1 {
+            expected.push(RigMessage::user(stored[1].inference_content()));
+        }
+        let native = AssistantMessage::new(
+            batch
+                .iter()
+                .map(|call| {
+                    AssistantContent::ToolCall(ProviderCall::from_wire(
+                        call.provider_call_id.as_str(),
+                        ToolFunction::new(
+                            call.name.clone().try_into().unwrap(),
+                            call.arguments.clone(),
+                        ),
+                    ))
+                })
+                .collect(),
+        );
+        stored[if index == 0 { 0 } else { 2 }]
+            .provider_turns
+            .insert(
+                batch[0].turn.to_string(),
+                serde_json::to_value(&native).unwrap(),
+            );
+        expected.push(RigMessage::Assistant(native));
+        expected.push(RigMessage::User {
+            content: batch
+                .iter()
+                .map(|call| {
+                    UserContent::ToolResult(ToolResult {
+                        call: rig_core::message::CallId::from_wire(&call.provider_call_id),
+                        name: call.name.clone().try_into().unwrap(),
+                        content: vec![ToolResultContent::text(&call.result)],
+                        is_error: !call.success,
+                    })
+                })
+                .collect(),
+        });
+    }
+    let messages = SurrealRepo::new(db.clone());
+    for msg in &stored {
+        messages.create(msg).await.unwrap();
+    }
+    let executions = SurrealRepo::new(db.clone());
+    for call in &calls {
+        executions.create(call).await.unwrap();
+    }
+    use frona::chat::message::repository::MessageRepository;
+    let reloaded = messages.find_by_chat_id("chat").await.unwrap();
+    let read = executions.find_by_chat_id("chat").await.unwrap();
+    let replay = builder.build(&reloaded, &read, &test_ctx(), None).await;
+    assert_eq!(replay.history, expected);
+    assert_eq!(
+        replay.history[2],
+        RigMessage::user(rows[1].inference_content())
+    );
+}

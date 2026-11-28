@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use base64::Engine;
 use rig_core::completion::message::{
-    AssistantMessage, CallId, DocumentSourceKind, ImageMediaType, MimeType, ToolResult,
-    ToolResultContent, UserContent,
+    AssistantMessage, DocumentSourceKind, ImageMediaType, MimeType, ToolResult, ToolResultContent,
+    UserContent,
 };
 use rig_core::completion::{AssistantContent, Message as RigMessage};
 
@@ -677,38 +677,42 @@ fn convert_agent_with_tool_calls(
         // A stopped loop may have recorded a proposal it never started. Only
         // calls with persisted executions belong to this completed history view.
         let mut remaining = tes.clone();
+        let mut ordered = Vec::with_capacity(tes.len());
+        let prefix = format!("{}-{turn}-", msg.id);
+        let canonical = msg.provider_turns.contains_key(&turn.to_string());
+        let mut slot = 0;
         assistant.content.retain(|item| {
             let AssistantContent::ToolCall(call) = item else {
                 return true;
             };
-            if let Some(index) = remaining.iter().position(|te| {
-                te.provider_call_id == call.id.wire() && te.name == call.function.name.as_str()
-            }) {
-                remaining.remove(index);
-                true
-            } else {
-                false
-            }
+            let ordinal = slot;
+            slot += 1;
+            let Some(index) = remaining.iter().position(|row| {
+                let stored_slot = row
+                    .id
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.parse::<usize>().ok());
+                (!canonical || stored_slot.is_none_or(|s| s == ordinal))
+                    && row.provider_call_id == call.id.wire()
+                    && row.name == call.function.name.as_str()
+            }) else {
+                return false;
+            };
+            ordered.push((call.id.clone(), remaining.remove(index)));
+            true
         });
         crate::tool::runtime_dispatch::project_assistant(&mut assistant);
-        let calls: Vec<_> = assistant.tool_calls().cloned().collect();
         if !assistant.content.is_empty() {
             result.push(RigMessage::Assistant(assistant));
         }
 
-        let tool_results: Vec<UserContent> = tes
+        // Admission and persistence can complete in a different order from the proposal.
+        // Emit each outcome in its original provider slot, including yielded handles.
+        let tool_results = ordered
             .iter()
-            .map(|te| {
-                let id = calls
-                    .iter()
-                    .find(|call| {
-                        call.id.wire() == te.provider_call_id
-                            && call.function.name.as_str() == te.name
-                    })
-                    .map(|call| call.id.clone())
-                    .unwrap_or_else(|| CallId::from_wire(&te.provider_call_id));
+            .map(|(id, te)| {
                 UserContent::ToolResult(ToolResult {
-                    call: id,
+                    call: id.clone(),
                     name: te
                         .name
                         .clone()
@@ -718,13 +722,13 @@ fn convert_agent_with_tool_calls(
                     is_error: !te.success,
                 })
             })
-            .collect();
+            .collect::<Vec<_>>();
         if !tool_results.is_empty() {
             result.push(RigMessage::User {
                 content: tool_results,
             });
         }
-        for te in tes.iter() {
+        for (_, te) in &ordered {
             if let Some(instructions) = &te.system_prompt {
                 result.push(RigMessage::user(instructions));
             }

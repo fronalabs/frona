@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 pub struct RuntimeControls {
     budget: Arc<dyn Budget>,
     report: ReportHandle,
+    steer: Arc<std::sync::Mutex<CancellationToken>>,
 }
 
 impl Default for RuntimeControls {
@@ -28,11 +29,34 @@ impl RuntimeControls {
         Self {
             budget,
             report: ReportHandle::default(),
+            steer: Default::default(),
+        }
+    }
+    /// Wake waits in this scope without cancelling their underlying execution.
+    pub fn steering_token(&self) -> CancellationToken {
+        self.steer.lock().expect("steering signal poisoned").clone()
+    }
+    pub(crate) fn finish_tool_wait(&self, observed: &CancellationToken) {
+        let mut signal = self.steer.lock().expect("steering signal poisoned");
+        if signal.is_cancelled() && *signal == *observed {
+            *signal = CancellationToken::new();
         }
     }
     pub fn report(&self) -> ReportHandle {
         self.report.clone()
     }
+    pub(crate) fn managed_tools(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> frona_harness::tools::ManagedToolControl {
+        frona_harness::tools::ManagedToolControl {
+            budget: self.budget.clone(),
+            cancellation: cancellation.clone(),
+            report: Some(self.report.clone()),
+            action: None,
+        }
+    }
+
     pub fn execution<'a>(&'a self, cancellation: &'a CancellationToken) -> ExecutionControl<'a> {
         ExecutionControl::new(self.budget.as_ref())
             .with_report(&self.report)

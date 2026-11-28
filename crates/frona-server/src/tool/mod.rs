@@ -1,6 +1,7 @@
 pub mod annotate;
 pub mod await_signal;
 pub mod browser;
+pub(crate) mod chat_executions;
 pub mod cli;
 pub mod create_agent;
 pub mod files;

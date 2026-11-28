@@ -1854,3 +1854,226 @@ async fn unexpected_submit_is_paired_without_acceptance_or_tool_allowance() {
         );
     }
 }
+
+#[tokio::test]
+async fn wait_in_a_later_turn_observes_the_original_execution_id() {
+    poll_build(false).await;
+}
+
+#[tokio::test]
+async fn approval_from_a_finished_turn_belongs_to_the_poll() {
+    poll_build(true).await;
+}
+
+async fn poll_build(approval: bool) {
+    use frona::tool::{AgentTool, InferenceContext, ToolDefinition, ToolOutput};
+    struct Build(tokio::sync::Notify, bool);
+    #[async_trait::async_trait]
+    impl AgentTool for Build {
+        fn name(&self) -> &str {
+            if self.1 { "ask_user_question" } else { "build" }
+        }
+        fn definitions(&self) -> Vec<ToolDefinition> {
+            MockInternalTool::new(self.name(), vec![]).definitions()
+        }
+        async fn execute(
+            &self,
+            _: &str,
+            _: serde_json::Value,
+            _: &InferenceContext,
+        ) -> Result<ToolOutput, AppError> {
+            self.0.notified().await;
+            if self.1 {
+                return Ok(
+                    ToolOutput::text("Deploy?").with_hitl(frona::inference::Hitl {
+                        prompt: "Deploy?".into(),
+                        url: String::new(),
+                        request: frona::inference::HitlRequest::Question {
+                            options: vec!["yes".into()],
+                        },
+                        status: frona::inference::tool_call::ToolStatus::Pending,
+                        response: None,
+                        delivery: None,
+                    }),
+                );
+            }
+            Ok(
+                ToolOutput::text("compiler finished").with_attachment(frona::storage::Attachment {
+                    owner: "agent".into(),
+                    path: "build.log".into(),
+                    filename: "build.log".into(),
+                    content_type: "text/plain".into(),
+                    size_bytes: 1,
+                    url: None,
+                }),
+            )
+        }
+    }
+    let build = Arc::new(Build(tokio::sync::Notify::new(), approval));
+    let mut tools = AgentToolRegistry::empty();
+    tools.register(build.clone());
+    let ctx = mock_context();
+    let db = surrealdb::Surreal::new::<surrealdb::engine::local::Mem>(())
+        .await
+        .unwrap();
+    frona::db::init::setup_schema(&db).await.unwrap();
+    let fixture = helpers::app_state::build(&db).await;
+    seed_tool_turn(&db, &ctx, "first").await;
+    let service = fixture.state.chat_service.clone();
+    let usage = test_metrics_ctx();
+    let mut id = String::new();
+    for phase in 0..if approval { 4 } else { 3 } {
+        let message_id = if phase == 0 {
+            "first".to_owned()
+        } else {
+            service
+                .create_executing_agent_message(&ctx.chat.as_ref().unwrap().id, &ctx.agent.id)
+                .await
+                .unwrap()
+                .id
+        };
+        let (name, args) = if phase == 0 {
+            (build.name(), serde_json::json!({}))
+        } else {
+            ("wait", serde_json::json!({"id": id}))
+        };
+        let provider = Arc::new(MockModelProvider::new(vec![
+            MockResponse::ToolCalls(vec![(format!("call-{phase}"), name.into(), args)]),
+            MockResponse::Text("done".into()),
+        ]));
+        let mut group = test_model_group();
+        group.providers = test_providers("mock", provider.clone());
+        group.inference.tool_max_wait_ms = if phase == 2 { 10000 } else { 1 };
+        if phase == 2 {
+            build.0.notify_one();
+        }
+        let controls = frona::inference::RuntimeControls::default();
+        if phase == 1 {
+            tools = AgentToolRegistry::empty();
+            controls.steering_token().cancel();
+            group.inference.tool_max_wait_ms = 60_000;
+        }
+        let outcome = frona::inference::tool_loop::run_tool_loop_controlled(
+            &group,
+            "system",
+            vec![RigMessage::user("observe")],
+            &tools,
+            ctx.event_tx.clone(),
+            &ctx,
+            &usage,
+            &service,
+            &message_id,
+            None,
+            &controls,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let message = service
+            .get_message(&ctx.user.id, &message_id)
+            .await
+            .unwrap();
+        if approval && phase == 2 {
+            let ToolLoopOutcome::ExternalToolPending { tool_calls, .. } = outcome else {
+                panic!("expected approval")
+            };
+            assert_eq!(tool_calls.len(), 1);
+            assert_eq!(tool_calls[0].message_id, message_id);
+            assert_ne!(tool_calls[0].id, id);
+            assert_eq!(provider.calls(), 1);
+            service
+                .pause_agent_message(
+                    message,
+                    frona::inference::tool_loop::PauseReason::Hitl,
+                    tool_calls.clone(),
+                )
+                .await
+                .unwrap();
+            let resolved = fixture
+                .state
+                .harness
+                .resolve_and_resume(
+                    &tool_calls[0].id,
+                    frona::inference::HitlResponse::Choice("deployed".into()),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(resolved,frona::inference::ResolveOutcome::Resolved {message_id: resumed,should_resume:true,..} if resumed == message_id)
+            );
+            continue;
+        }
+        // Compare the tool suffix actually sent to the model with the projection
+        // of this same segment read from the database.
+        use frona::inference::conversation::{
+            ConversationBuilder, ConversationContext, DefaultConversationBuilder,
+        };
+        let restored_calls = service
+            .get_tool_calls_by_message(&message_id)
+            .await
+            .unwrap();
+        let restored = DefaultConversationBuilder {
+            user_service: fixture.state.user_service.clone(),
+            storage_service: fixture.state.storage_service.clone(),
+            agent_service: fixture.state.agent_service.clone(),
+        }
+        .build(
+            std::slice::from_ref(&message),
+            &restored_calls,
+            &ConversationContext {
+                user_id: ctx.user.id.clone(),
+                agent_id: ctx.agent.id.clone(),
+                model_config: group.main.clone(),
+            },
+            None,
+        )
+        .await;
+        let sent = provider.last_history();
+        assert_eq!(&sent[sent.len() - 2..], restored.history.as_slice());
+        service.complete_agent_message(message).await.unwrap();
+        assert_eq!(provider.calls(), 2);
+        let calls = service
+            .get_tool_calls_by_message(&message_id)
+            .await
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].provider_call_id, format!("call-{phase}"));
+        if phase == 0 {
+            id = calls[0].id.clone();
+        } else {
+            assert_ne!(calls[0].id, id);
+        }
+        if phase == 3 {
+            assert_eq!(calls[0].result, "deployed");
+            assert!(calls[0].hitl.is_none());
+        } else if phase == 2 {
+            assert_eq!(calls[0].result, "compiler finished");
+            let original = service.get_message(&ctx.user.id, "first").await.unwrap();
+            assert_eq!(original.attachments.len(), 1);
+            assert_eq!(original.attachments[0].path, "build.log");
+            assert!(
+                service
+                    .get_message(&ctx.user.id, &message_id)
+                    .await
+                    .unwrap()
+                    .attachments
+                    .is_empty()
+            );
+        } else {
+            let result: serde_json::Value = serde_json::from_str(&calls[0].result).unwrap();
+            assert_eq!(
+                result,
+                serde_json::json!({"status":"running","execution_id":id})
+            );
+        }
+    }
+    assert!(
+        service
+            .get_tool_call(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .contains("running")
+    );
+}

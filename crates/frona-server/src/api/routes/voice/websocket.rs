@@ -273,16 +273,17 @@ async fn handle_voice_turn(
                     "type": "sendDigits",
                     "digits": tool_call.result
                 });
-                ws_send
+                let sent = ws_send
                     .send(Message::Text(dtmf_msg.to_string().into()))
-                    .await
-                    .ok();
-
-                let _ = state
-                    .chat_service
-                    .resolve_tool_call(&tool_call.id, Some("DTMF sent".to_string()))
                     .await;
-
+                let (result, success) = match sent {
+                    Ok(()) => ("DTMF sent".to_owned(), true),
+                    Err(error) => (format!("Failed to send DTMF: {error}"), false),
+                };
+                state
+                    .chat_service
+                    .finish_voice_tool(&tool_call.id, &result, success)
+                    .await?;
                 response.content = turn_text.clone();
                 let _ = state.chat_service.complete_agent_message(response).await;
             }
@@ -297,10 +298,10 @@ async fn handle_voice_turn(
                     .unwrap();
                 tracing::debug!(chat_id = %chat_id, "Hangup requested by agent");
 
-                let _ = state
+                state
                     .chat_service
-                    .resolve_tool_call(&tool_call.id, Some("Call ended".to_string()))
-                    .await;
+                    .finish_voice_tool(&tool_call.id, "Call ended", true)
+                    .await?;
 
                 response.content = turn_text.clone();
                 let _ = state.chat_service.complete_agent_message(response).await;

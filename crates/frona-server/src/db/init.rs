@@ -220,6 +220,8 @@ pub async fn setup_schema(db: &Surreal<Db>) -> Result<(), surrealdb::Error> {
         DEFINE INDEX IF NOT EXISTS idx_pcb_lookup ON TABLE principal_credential_binding COLUMNS user_id, principal.kind, principal.id, query;
         DEFINE INDEX IF NOT EXISTS idx_pcb_chat ON TABLE principal_credential_binding COLUMNS scope.Chat.chat_id;
 
+        DEFINE TABLE IF NOT EXISTS chat_follow_up SCHEMALESS;
+        DEFINE INDEX IF NOT EXISTS idx_follow_up_chat ON chat_follow_up FIELDS chat_id, delivered, created_at;
         DEFINE TABLE IF NOT EXISTS tool_call SCHEMALESS;
         DEFINE INDEX IF NOT EXISTS idx_tool_call_chat ON TABLE tool_call COLUMNS chat_id;
         DEFINE INDEX IF NOT EXISTS idx_tool_call_message ON TABLE tool_call COLUMNS message_id;
@@ -240,6 +242,10 @@ pub async fn setup_schema(db: &Surreal<Db>) -> Result<(), surrealdb::Error> {
         DEFINE EVENT IF NOT EXISTS cascade_delete_chat_messages ON TABLE chat
           WHEN $event = 'DELETE'
           THEN (DELETE FROM message WHERE chat_id = meta::id($before.id));
+
+        DEFINE EVENT IF NOT EXISTS cascade_delete_chat_follow_ups ON TABLE chat
+          WHEN $event = 'DELETE'
+          THEN (DELETE FROM chat_follow_up WHERE chat_id = meta::id($before.id));
 
         DEFINE EVENT IF NOT EXISTS cascade_delete_chat_bindings ON TABLE chat
           WHEN $event = 'DELETE'

@@ -199,10 +199,11 @@ impl ChatSessionContext {
         for filter in tool_filters {
             tool_registry.apply_filter(filter);
         }
-        let tools = crate::inference::tool_loop::to_rig_tool_definitions(
-            tool_registry.definitions(),
-            tool_registry.mcp_bridge_mode(),
-        );
+        let tools = crate::inference::tool_loop::chat_tool_definitions(
+            &tool_registry,
+            &harness.chat_service,
+            &tool_ctx,
+        )?;
         let request = conversation
             .prepare(
                 harness.chat_service.compactor(),

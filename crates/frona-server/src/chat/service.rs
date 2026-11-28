@@ -401,7 +401,7 @@ impl ChatService {
                 "UPDATE type::record('message', $id) CONTENT object::extend($snapshot, {
                 id: id,
                 provider_turns: provider_turns,
-                attachments: IF role = 'agent' {
+                attachments: IF $is_agent {
                     array::fold($snapshot.attachments, attachments ?? [], |$all, $item|
                         IF array::any($all, |$a| $a.owner = $item.owner AND $a.path = $item.path) {
                             $all
@@ -410,6 +410,7 @@ impl ChatService {
             }) RETURN *, meta::id(id) AS id",
             )
             .bind(("id", msg.id.clone()))
+            .bind(("is_agent", msg.role == MessageRole::Agent))
             .bind(("snapshot", msg.clone()))
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -826,6 +827,109 @@ impl ChatService {
             .collect();
 
         Ok(PaginatedMessagesResponse { messages, has_more })
+    }
+
+    pub(crate) async fn follow_up_receipt(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<Option<crate::core::follow_ups::Receipt>, AppError> {
+        let mut rows = self
+            .message_repo
+            .db()
+            .query("SELECT chat_id, input, delivered FROM type::record('chat_follow_up',$id)")
+            .bind(("id", id.to_string()))
+            .await
+            .map_err(db_err)?;
+        let value: Option<serde_json::Value> = rows.take(0).map_err(db_err)?;
+        value
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(db_err)
+    }
+    pub(crate) async fn accept_follow_up(
+        &self,
+        chat_id: &str,
+        request: &crate::core::follow_ups::FollowUp,
+    ) -> Result<(), AppError> {
+        self.message_repo.db().query("CREATE type::record('chat_follow_up',$id) SET chat_id=$chat, input=$input, delivered=false, created_at=time::now()")
+            .bind(("id",request.request_id.to_string())).bind(("input",serde_json::json!(request))).bind(("chat",chat_id.to_owned())).await.map_err(db_err)?.check().map_err(db_err)?;
+        Ok(())
+    }
+    pub(crate) async fn pending_follow_ups(
+        &self,
+        chat_id: Option<&str>,
+    ) -> Result<Vec<crate::core::follow_ups::Receipt>, AppError> {
+        let mut result = self.message_repo.db().query("SELECT chat_id,input,delivered,created_at FROM chat_follow_up WHERE delivered=false AND ($chat IS NONE OR chat_id=$chat) ORDER BY input.delivery DESC, created_at ASC")
+            .bind(("chat",chat_id.map(str::to_owned))).await.map_err(db_err)?;
+        let values: Vec<serde_json::Value> = result.take(0).map_err(db_err)?;
+        values
+            .into_iter()
+            .map(|v| serde_json::from_value(v).map_err(db_err))
+            .collect()
+    }
+    /// Commit delivery together with its bound user message and response slot.
+    pub(crate) async fn activate_follow_up(
+        &self,
+        receipt: &crate::core::follow_ups::Receipt,
+    ) -> Result<Message, AppError> {
+        let request = &receipt.input;
+        let mut chat = self
+            .find_chat(&receipt.chat_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Chat not found".into()))?;
+        let mut user = Message::builder(&chat.id, MessageRole::User, request.content.clone())
+            .attachments(request.attachments.clone())
+            .build();
+        user.id = format!("follow-up-input-{}", request.request_id);
+        user.metadata.insert(
+            "follow_up_request_id".into(),
+            serde_json::json!(request.request_id),
+        );
+        let prior = chat.agent_context_state.clone();
+        let context = self
+            .bind_message_context(&mut chat, &mut user, None, None)
+            .await?;
+        let mut assistant = Message::builder(&chat.id, MessageRole::Agent, String::new())
+            .agent_id(chat.agent_id.clone())
+            .status(MessageStatus::Executing)
+            .build();
+        assistant.id = request.response_id();
+        let tx = self
+            .message_repo
+            .db()
+            .clone()
+            .begin()
+            .await
+            .map_err(db_err)?;
+        let mut claimed = tx.query("UPDATE type::record('chat_follow_up',$id) SET delivered=true WHERE delivered=false RETURN VALUE meta::id(id)").bind(("id",request.request_id.to_string())).await.map_err(db_err)?;
+        if claimed.take::<Vec<String>>(0).map_err(db_err)?.is_empty() {
+            return Err(AppError::Conflict("Follow-up already delivered".into()));
+        }
+        for row in context.iter().chain([&user, &assistant]) {
+            let _: Option<surrealdb::types::Value> = tx
+                .create(("message", row.id.clone()))
+                .content(row.clone())
+                .await
+                .map_err(db_err)?;
+        }
+        if chat.agent_context_state != prior {
+            tx.query("UPDATE type::record('chat',$id) SET agent_context_state=$state")
+                .bind(("id", chat.id.clone()))
+                .bind(("state", chat.agent_context_state.clone()))
+                .await
+                .map_err(db_err)?
+                .check()
+                .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        self.presign_and_broadcast_message(
+            user,
+            &chat.user_id,
+            chat.space_id.as_deref(),
+            crate::chat::broadcast::EntityAction::Created,
+        )
+        .await?;
+        Ok(assistant)
     }
 
     pub async fn create_stream_user_message(
@@ -1423,18 +1527,22 @@ impl ChatService {
                 chat.space_id.clone(),
                 None,
             );
-            self.broadcast.send(crate::chat::broadcast::BroadcastEvent {
-                user_id: chat.user_id.clone(),
-                chat_id: Some(chat.id.clone()),
-                space_id: chat.space_id.clone(),
-                kind: crate::chat::broadcast::BroadcastEventKind::Inference(
-                    crate::inference::tool_loop::InferenceEventKind::Cancelled {
-                        reason: "Cancelled".to_string(),
-                    },
-                ),
-            });
+            self.broadcast_chat_cancelled(&chat);
         }
         Ok(updated.into())
+    }
+
+    pub(crate) fn broadcast_chat_cancelled(&self, chat: &Chat) {
+        self.broadcast.send(crate::chat::broadcast::BroadcastEvent {
+            user_id: chat.user_id.clone(),
+            chat_id: Some(chat.id.clone()),
+            space_id: chat.space_id.clone(),
+            kind: crate::chat::broadcast::BroadcastEventKind::Inference(
+                crate::inference::tool_loop::InferenceEventKind::Cancelled {
+                    reason: "Cancelled".to_string(),
+                },
+            ),
+        });
     }
 
     /// Persist the failure so live and reloaded chats show the same error.
@@ -2216,4 +2324,8 @@ mod tests {
             "fallback text"
         );
     }
+}
+
+fn db_err(error: impl std::fmt::Display) -> AppError {
+    AppError::Database(error.to_string())
 }

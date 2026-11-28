@@ -26,10 +26,11 @@ impl Command for CompactCommand {
                 "Session history no longer matches its compaction source".into(),
             ));
         }
-        let tools = crate::inference::tool_loop::to_rig_tool_definitions(
-            ctx.session.tool_registry.definitions(),
-            ctx.session.tool_registry.mcp_bridge_mode(),
-        );
+        let tools = crate::inference::tool_loop::chat_tool_definitions(
+            &ctx.session.tool_registry,
+            &ctx.harness.chat_service,
+            &ctx.session.tool_ctx,
+        )?;
         let outcome = ctx
             .harness
             .chat_service

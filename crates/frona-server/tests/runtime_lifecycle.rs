@@ -1530,3 +1530,652 @@ async fn shutdown(app: &ServerFixture) {
     app.state.shutdown_token.cancel();
     idle(app).await;
 }
+
+#[derive(Default)]
+struct HeldBuild {
+    name: Option<&'static str>,
+    finished: tokio::sync::Notify,
+    cancel_token: Mutex<Option<tokio_util::sync::CancellationToken>>,
+    approval: bool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    invocations: std::sync::atomic::AtomicUsize,
+}
+#[async_trait::async_trait]
+impl frona::tool::AgentTool for HeldBuild {
+    fn name(&self) -> &str {
+        self.name.unwrap_or("held_build")
+    }
+    fn definitions(&self) -> Vec<frona::tool::ToolDefinition> {
+        vec![frona::tool::ToolDefinition {
+            id: self.name().into(),
+            provider_id: self.name().into(),
+            description: "Run build".into(),
+            parameters: serde_json::json!({"type":"object","properties":{}}),
+        }]
+    }
+    async fn execute(
+        &self,
+        _: &str,
+        _: serde_json::Value,
+        context: &frona::tool::InferenceContext,
+    ) -> Result<frona::tool::ToolOutput, frona::core::error::AppError> {
+        self.invocations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.cancel_token.lock().unwrap() = Some(context.cancel_token.clone());
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.finished.notify_one();
+        let result = frona::tool::ToolOutput::text("compiled");
+        if self.approval {
+            return Ok(result.with_hitl(frona::inference::Hitl {
+                prompt: "Continue?".into(),
+                url: String::new(),
+                request: frona::inference::HitlRequest::Question {
+                    options: vec!["yes".into()],
+                },
+                status: frona::inference::tool_call::ToolStatus::Pending,
+                response: None,
+                delivery: None,
+            }));
+        }
+        Ok(result)
+    }
+}
+
+async fn chat_http(
+    app: &axum::Router,
+    token: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use tower::ServiceExt;
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(if body.is_some() { "POST" } else { "GET" })
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    body.map(|v| v.to_string()).unwrap_or_default(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn stream_worker_routes_steer_and_queue_at_their_delivery_boundaries() {
+    for mode in ["steer", "queue", "mixed", "stop", "approval"] {
+        tokio::time::timeout(std::time::Duration::from_secs(25), follow_up_scenario(mode))
+            .await
+            .expect("worker must settle");
+    }
+}
+async fn follow_up_scenario(mode: &str) {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Surreal::new::<surrealdb::engine::local::Mem>(())
+        .await
+        .unwrap();
+    db.use_ns("frona").use_db("frona").await.unwrap();
+    let fast = Arc::new(HeldBuild {
+        name: Some("fast_check"),
+        ..Default::default()
+    });
+    let mut proposals = Vec::new();
+    if mode == "queue" {
+        fast.release.notify_one();
+        proposals.extend(call("fast_check", json!({})));
+    }
+    proposals.extend(call("held_build", json!({})));
+    let mut turns = vec![proposals];
+    if matches!(mode, "queue" | "approval" | "mixed") {
+        turns.push(vec![AssistantContent::text("first done")]);
+    }
+    turns.push(vec![AssistantContent::text("followed up")]);
+    turns.push(vec![AssistantContent::text("race delivered")]);
+    let script = Script::new(turns);
+    let gate = Arc::new(HeldBuild {
+        approval: mode == "approval",
+        ..Default::default()
+    });
+    let mut model = group(script.clone());
+    model.inference.tool_max_wait_ms = 10_000;
+    let runtime = fixture(db, dir.path(), model, vec![gate.clone(), fast.clone()]).await;
+    let user = create_user(&runtime, frona::handle!("alice"), "Alice")
+        .await
+        .unwrap();
+    let mut config = agent();
+    config.tools = Some(vec!["held_build".into(), "fast_check".into()]);
+    let agent = create_agent(&runtime, &user.id, config).await.unwrap();
+    let chat = create_chat(&runtime, &user.id, &agent.id).await.unwrap();
+    let state = &runtime.state;
+    let (token, _) = state
+        .token_service
+        .create_session_pair(&state.keypair_service, &user)
+        .await
+        .unwrap();
+    let router = frona::api::routes::messages::router().with_state(state.clone());
+    let stream = format!("/api/chats/{}/messages/stream", chat.id);
+    let follow = format!("/api/chats/{}/follow-ups", chat.id);
+    let (status, body) =
+        chat_http(&router, &token, &stream, Some(json!({"content":"build"}))).await;
+    assert!(status.is_success(), "{body}");
+    if tokio::time::timeout(std::time::Duration::from_secs(8), gate.entered.notified())
+        .await
+        .is_err()
+    {
+        let rows = state
+            .chat_service
+            .get_stored_messages(&chat.id)
+            .await
+            .unwrap();
+        panic!("build did not start: {rows:?}");
+    }
+    if mode == "queue" {
+        fast.finished.notified().await;
+    }
+    let (_, active) = chat_http(&router, &token, &follow, None).await;
+    let delivery = if matches!(mode, "steer" | "mixed") {
+        "steer"
+    } else {
+        "queue"
+    };
+    let input = json!({"request_id":uuid::Uuid::new_v4(),"delivery":delivery,"target":active["active_turn"],"content":"check compiler errors"});
+    let mut stale = input.clone();
+    stale["target"] = json!("stale");
+    assert_eq!(
+        chat_http(&router, &token, &follow, Some(stale)).await.0,
+        axum::http::StatusCode::CONFLICT
+    );
+    let mut events = state.broadcast_service.subscribe_raw();
+    if mode == "mixed" {
+        let deferred = json!({"request_id":uuid::Uuid::new_v4(),"delivery":"queue","target":active["active_turn"],"content":"after the redirect"});
+        assert!(
+            chat_http(&router, &token, &follow, Some(deferred))
+                .await
+                .0
+                .is_success()
+        );
+    }
+    let (status, ack) = chat_http(&router, &token, &follow, Some(input.clone())).await;
+    assert!(status.is_success(), "{ack}");
+    assert_eq!(
+        chat_http(&router, &token, &follow, Some(input)).await.1["id"],
+        ack["id"]
+    );
+    if mode == "stop" {
+        assert_eq!(
+            chat_http(
+                &router,
+                &token,
+                &format!("/api/chats/{}/cancel", chat.id),
+                Some(json!({}))
+            )
+            .await
+            .1["cancelled"],
+            true
+        );
+    }
+    if matches!(mode, "queue" | "approval") {
+        assert_eq!(script.history.lock().unwrap().len(), 1);
+        if mode == "queue" {
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(11)).await;
+            tokio::time::resume();
+        } else {
+            gate.release.notify_one();
+        }
+    }
+    if mode == "approval" {
+        while let Some(event) = events.recv().await {
+            if matches!(
+                event.kind,
+                frona::chat::broadcast::BroadcastEventKind::Inference(
+                    frona::inference::InferenceEventKind::Paused { .. }
+                )
+            ) {
+                break;
+            }
+        }
+        let (status, response) =
+            chat_http(&router, &token, &stream, Some(json!({"content":"yes"}))).await;
+        assert!(status.is_success(), "{response}");
+    }
+    let follow_id = loop {
+        if let Some(event) = events.recv().await
+            && let frona::chat::broadcast::BroadcastEventKind::Inference(
+                frona::inference::InferenceEventKind::Done { message },
+            ) = event.kind
+            && message.content == "followed up"
+        {
+            break message.id;
+        }
+    };
+    if mode == "queue" {
+        let ctx = frona::inference::conversation::ConversationContext {
+            agent_id: agent.id.clone(),
+            user_id: user.id.clone(),
+            model_config: group(script.clone()).main,
+        };
+        assert_latest_request_replays(&runtime, &chat.id, &follow_id, &ctx, &script).await;
+        let mut probe = ChatProbe::new(&runtime, &chat.id, &user).await;
+        while probe.request("follow-ups", None).await["active_turn"].is_string() {
+            tokio::task::yield_now().await;
+        }
+        let count = script.history.lock().unwrap().len();
+        assert_eq!(count, 3);
+        let history = script.history.lock().unwrap().clone();
+        assert!(
+            !serde_json::to_string(&history[1])
+                .unwrap()
+                .contains("check compiler errors")
+        );
+        let queued = serde_json::to_string(&history[2]).unwrap();
+        assert!(queued.contains("first done") && queued.contains("check compiler errors"));
+        let calls = state.chat_service.get_tool_calls(&chat.id).await.unwrap();
+        let build = calls.iter().find(|c| c.name == "held_build").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&build.result).unwrap(),
+            json!({"status":"running","execution_id":build.id})
+        );
+        gate.release.notify_one();
+        gate.finished.notified().await;
+        assert_eq!(script.history.lock().unwrap().len(), count);
+        {
+            let mut turns = script.turns.lock().unwrap();
+            turns.clear();
+            turns.extend([
+                call("wait", json!({"id":build.id})),
+                vec![AssistantContent::text("retrieved")],
+            ]);
+        }
+        probe.send("retrieve queued build").await;
+        let final_id = probe.done("retrieved").await;
+        assert_latest_request_replays(&runtime, &chat.id, &final_id, &ctx, &script).await;
+        let rows = state.chat_service.get_tool_calls(&chat.id).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter().find(|c| c.name == "wait").unwrap().result,
+            "compiled"
+        );
+        assert_eq!(
+            rows.iter().find(|c| c.id == build.id).unwrap().result,
+            build.result
+        );
+        assert_eq!(
+            gate.invocations.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            fast.invocations.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        shutdown(&runtime).await;
+        return;
+    }
+    if mode == "stop" {
+        assert!(
+            gate.cancel_token
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .is_cancelled()
+        );
+    }
+    let history = script.history.lock().unwrap().clone();
+    let last = serde_json::to_string(history.last().unwrap()).unwrap();
+    assert!(last.contains("check compiler errors"));
+    if mode == "mixed" {
+        let steered = serde_json::to_string(&history[1]).unwrap();
+        assert!(
+            steered.contains("check compiler errors") && !steered.contains("after the redirect")
+        );
+        assert!(last.contains("after the redirect"));
+    }
+    if mode != "stop" && mode != "approval" {
+        assert!(last.contains(if delivery == "steer" {
+            "execution_id"
+        } else {
+            "compiled"
+        }));
+    }
+    assert_eq!(
+        history.len(),
+        if matches!(mode, "steer" | "stop") {
+            2
+        } else {
+            3
+        }
+    );
+    gate.release.notify_one();
+    assert_eq!(
+        gate.invocations.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    // The Done event precedes releasing ownership of the mailbox. A submit
+    // racing that release must either commit once or receive a stale target.
+    let raced = json!({"request_id":uuid::Uuid::new_v4(),"delivery":"steer","target":format!("follow-up-{}",ack["id"].as_str().unwrap()),"content":"final answer race"});
+    let (status, _) = chat_http(&router, &token, &follow, Some(raced.clone())).await;
+    if status.is_success() {
+        while let Some(event) = events.recv().await {
+            if matches!(event.kind,frona::chat::broadcast::BroadcastEventKind::Inference(frona::inference::InferenceEventKind::Done{message}) if message.content=="race delivered")
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            chat_http(&router, &token, &follow, Some(raced)).await.1["delivered"],
+            true
+        );
+    } else {
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    }
+    shutdown(&runtime).await;
+}
+
+struct ChatProbe {
+    router: axum::Router,
+    token: String,
+    chat_id: String,
+    events: tokio::sync::mpsc::UnboundedReceiver<frona::chat::broadcast::BroadcastEvent>,
+}
+
+impl ChatProbe {
+    async fn new(app: &ServerFixture, chat_id: &str, user: &frona::auth::User) -> Self {
+        let state = &app.state;
+        let (token, _) = state
+            .token_service
+            .create_session_pair(&state.keypair_service, user)
+            .await
+            .unwrap();
+        Self {
+            router: frona::api::routes::messages::router().with_state(state.clone()),
+            token,
+            chat_id: chat_id.into(),
+            events: state.broadcast_service.subscribe_raw(),
+        }
+    }
+
+    async fn request(&self, route: &str, body: Option<serde_json::Value>) -> serde_json::Value {
+        let path = format!("/api/chats/{}/{route}", self.chat_id);
+        let (status, result) = chat_http(&self.router, &self.token, &path, body).await;
+        assert!(status.is_success(), "{route}: {status} {result}");
+        result
+    }
+
+    async fn send(&self, text: &str) {
+        self.request("messages/stream", Some(serde_json::json!({"content":text})))
+            .await;
+    }
+
+    async fn steer(&self, text: &str) {
+        let status = self.request("follow-ups", None).await;
+        assert!(status["active_turn"].is_string());
+        self.request("follow-ups", Some(serde_json::json!({
+            "request_id":uuid::Uuid::new_v4(), "delivery":"steer", "target":status["active_turn"], "content":text
+        }))).await;
+    }
+
+    async fn event(&mut self) -> frona::inference::InferenceEventKind {
+        loop {
+            let event = self.events.recv().await.expect("open event stream");
+            if event.chat_id.as_deref() == Some(&self.chat_id)
+                && let frona::chat::broadcast::BroadcastEventKind::Inference(kind) = event.kind
+            {
+                return kind;
+            }
+        }
+    }
+
+    async fn done(&mut self, expected: &str) -> String {
+        use frona::inference::InferenceEventKind;
+        loop {
+            match self.event().await {
+                InferenceEventKind::Done { message } if message.content == expected => {
+                    while self.request("follow-ups", None).await["active_turn"].is_string() {
+                        tokio::task::yield_now().await;
+                    }
+                    return message.id;
+                }
+                InferenceEventKind::Failed { error, .. } => panic!("worker failed: {error:?}"),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn assert_steer_follows_results(script: &Script, tools: &[&str], steer: &str) {
+    use rig_core::completion::message::UserContent;
+    let requests = script.history.lock().unwrap();
+    let Some(Message::User { content }) = requests.last().unwrap().last() else {
+        panic!("expected results followed by steering input")
+    };
+    assert_eq!(content.len(), tools.len() + 1);
+    let history = requests.last().unwrap();
+    let Message::Assistant(proposal) = &history[history.len() - 2] else {
+        panic!("expected tool proposal")
+    };
+    assert_eq!(proposal.content.len(), tools.len());
+    for ((item, name), proposal) in content.iter().zip(tools).zip(&proposal.content) {
+        let AssistantContent::ToolCall(proposal) = proposal else {
+            panic!("expected tool call")
+        };
+        let UserContent::ToolResult(result) = item else {
+            panic!("expected tool result")
+        };
+        assert_eq!(result.call, proposal.id);
+        assert_eq!(result.name.as_str(), *name);
+    }
+    assert!(matches!(content.last(), Some(UserContent::Text(text)) if text.text == steer));
+}
+
+async fn assert_latest_request_replays(
+    app: &ServerFixture,
+    chat_id: &str,
+    final_id: &str,
+    ctx: &frona::inference::conversation::ConversationContext,
+    script: &Script,
+) {
+    use frona::inference::conversation::DefaultConversationBuilder;
+    let state = &app.state;
+    let builder = DefaultConversationBuilder {
+        user_service: state.user_service.clone(),
+        agent_service: state.agent_service.clone(),
+        storage_service: state.storage_service.clone(),
+    };
+    let mut replay = frona::chat::conversation::PersistentConversation::load(
+        &state.chat_service,
+        chat_id,
+        Some(final_id),
+        &builder,
+        ctx,
+    )
+    .await
+    .unwrap()
+    .into_model_history()
+    .history;
+    assert!(matches!(replay.pop(), Some(Message::Assistant { .. })));
+    // Rig adapts consecutive user rows to one content array at the wire boundary.
+    let wire = rig_core::test_utils::MockScript::new("fixture").with_id(&ctx.model_config.model_id);
+    let replay = rig_core::completion::history::adapt(&replay, &wire);
+    assert_eq!(&replay, script.history.lock().unwrap().last().unwrap());
+}
+
+#[tokio::test]
+async fn steered_parallel_tools_and_interrupted_polls_replay_across_server_instances() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), parallel_poll_scenario())
+        .await
+        .expect("chat reaches each barrier");
+}
+
+async fn parallel_poll_scenario() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Surreal::new::<surrealdb::engine::local::Mem>(())
+        .await
+        .unwrap();
+    db.use_ns("frona").use_db("frona").await.unwrap();
+    let mut batch = call("fast_check", json!({}));
+    batch.extend(call("held_build", json!({})));
+    let script = Script::new(vec![batch, vec![AssistantContent::text("redirected")]]);
+    let model = group(script.clone());
+    let build = Arc::new(HeldBuild::default());
+    let fast = Arc::new(HeldBuild {
+        name: Some("fast_check"),
+        ..Default::default()
+    });
+    fast.release.notify_one();
+    let runtime = fixture(
+        db.clone(),
+        dir.path(),
+        model,
+        vec![build.clone(), fast.clone()],
+    )
+    .await;
+    let user = create_user(&runtime, frona::handle!("alice"), "Alice")
+        .await
+        .unwrap();
+    let mut config = agent();
+    config.tools = Some(vec!["held_build".into(), "fast_check".into()]);
+    let agent = create_agent(&runtime, &user.id, config).await.unwrap();
+    let chat = create_chat(&runtime, &user.id, &agent.id).await.unwrap();
+    let ctx = frona::inference::conversation::ConversationContext {
+        agent_id: agent.id,
+        user_id: user.id.clone(),
+        model_config: group(script.clone()).main,
+    };
+    let mut probe = ChatProbe::new(&runtime, &chat.id, &user).await;
+    probe.send("start checks").await;
+    fast.entered.notified().await;
+    fast.finished.notified().await;
+    build.entered.notified().await;
+    probe.steer("investigate diagnostics").await;
+    let final_id = probe.done("redirected").await;
+    assert_latest_request_replays(&runtime, &chat.id, &final_id, &ctx, &script).await;
+    assert_steer_follows_results(
+        &script,
+        &["fast_check", "held_build"],
+        "investigate diagnostics",
+    );
+    let service = &runtime.state.chat_service;
+    let calls = service.get_tool_calls(&chat.id).await.unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls
+            .iter()
+            .find(|c| c.name == "fast_check")
+            .unwrap()
+            .result,
+        "compiled"
+    );
+    let original = calls.iter().find(|c| c.name == "held_build").unwrap();
+    let id = &original.id;
+    let running = json!({"status":"running","execution_id":id});
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&original.result).unwrap(),
+        running
+    );
+    let poll = || call("wait", json!({"id":id}));
+    script
+        .turns
+        .lock()
+        .unwrap()
+        .extend([poll(), vec![AssistantContent::text("poll redirected")]]);
+    probe.send("poll build").await;
+    while !matches!(probe.event().await,frona::inference::InferenceEventKind::ToolCall{name,..} if name=="wait")
+    {
+    }
+    probe.steer("pause monitoring").await;
+    let final_id = probe.done("poll redirected").await;
+    assert_latest_request_replays(&runtime, &chat.id, &final_id, &ctx, &script).await;
+    let calls = service.get_tool_calls(&chat.id).await.unwrap();
+    assert_steer_follows_results(&script, &["wait"], "pause monitoring");
+    let waits: Vec<_> = calls.iter().filter(|c| c.name == "wait").collect();
+    assert_eq!(waits.len(), 1);
+    assert_ne!(waits[0].id, *id);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&waits[0].result).unwrap(),
+        running
+    );
+
+    let count = script.history.lock().unwrap().len();
+    build.release.notify_one();
+    build.finished.notified().await;
+    assert_eq!(script.history.lock().unwrap().len(), count);
+    // Keep the second batch open until steer, with the original execution already complete.
+    let mut batch = poll();
+    batch.extend(call("fast_check", json!({})));
+    script
+        .turns
+        .lock()
+        .unwrap()
+        .extend([batch, vec![AssistantContent::text("collected")]]);
+    probe.send("collect completed build").await;
+    fast.entered.notified().await;
+    probe.steer("summarize build").await;
+    let final_id = probe.done("collected").await;
+    assert_steer_follows_results(&script, &["wait", "fast_check"], "summarize build");
+    assert_latest_request_replays(&runtime, &chat.id, &final_id, &ctx, &script).await;
+    let calls = service.get_tool_calls(&chat.id).await.unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.name == "wait" && c.result == "compiled")
+            .count(),
+        1
+    );
+    assert_eq!(
+        service.get_tool_call(id).await.unwrap().unwrap().result,
+        original.result
+    );
+    fast.release.notify_one();
+    fast.finished.notified().await;
+    shutdown(&runtime).await;
+    drop(probe);
+    drop(runtime);
+
+    let restarted_script =
+        Script::new(vec![poll(), vec![AssistantContent::text("lookup handled")]]);
+    let restarted = fixture(
+        db,
+        dir.path(),
+        group(restarted_script.clone()),
+        vec![build.clone()],
+    )
+    .await;
+    let mut probe = ChatProbe::new(&restarted, &chat.id, &user).await;
+    probe.send("check old handle").await;
+    let final_id = probe.done("lookup handled").await;
+    assert_latest_request_replays(&restarted, &chat.id, &final_id, &ctx, &restarted_script).await;
+    let calls = restarted
+        .state
+        .chat_service
+        .get_tool_calls(&chat.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.name == "wait"
+                && !c.success
+                && c.result.contains("execution handle unavailable"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        build.invocations.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    shutdown(&restarted).await;
+}

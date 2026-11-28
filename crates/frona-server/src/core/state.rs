@@ -56,6 +56,7 @@ use crate::db::repo::spaces::SurrealSpaceRepo;
 
 #[derive(Clone, Default)]
 pub struct ActiveSessions {
+    pub follow_ups: super::follow_ups::FollowUps,
     inner: Arc<Mutex<HashMap<String, (u64, CancellationToken)>>>,
     sequence: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -78,6 +79,10 @@ impl Drop for ActiveSessionGuard {
 }
 
 impl ActiveSessions {
+    pub(crate) fn is_registered(&self, chat_id: &str) -> bool {
+        self.inner.lock().unwrap().contains_key(chat_id)
+    }
+
     pub async fn register(&self, chat_id: &str) -> CancellationToken {
         let token = CancellationToken::new();
         self.insert(chat_id, token.clone());

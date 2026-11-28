@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub struct RuntimeControls {
+    handoff: CancellationToken,
     budget: Arc<dyn Budget>,
     report: ReportHandle,
     steer: Arc<std::sync::Mutex<CancellationToken>>,
@@ -30,6 +31,7 @@ impl RuntimeControls {
             budget,
             report: ReportHandle::default(),
             steer: Default::default(),
+            handoff: CancellationToken::new(),
         }
     }
     /// Wake waits in this scope without cancelling their underlying execution.
@@ -41,6 +43,16 @@ impl RuntimeControls {
         if signal.is_cancelled() && *signal == *observed {
             *signal = CancellationToken::new();
         }
+    }
+    pub(crate) fn continuation(&self) -> Self {
+        Self::new(self.budget.clone())
+    }
+    pub(crate) fn request_handoff(&self) {
+        self.handoff.cancel();
+        self.steering_token().cancel();
+    }
+    pub(crate) fn handoff_requested(&self) -> bool {
+        self.handoff.is_cancelled()
     }
     pub fn report(&self) -> ReportHandle {
         self.report.clone()

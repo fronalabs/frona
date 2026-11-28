@@ -126,6 +126,31 @@ impl Harness {
         tool_filters: &[ToolFilter],
         command_context_registry: Option<Arc<CommandRegistry>>,
     ) {
+        self.run_turn_controlled(
+            user_id,
+            chat_id,
+            message_id,
+            cancel_token,
+            builder,
+            tool_filters,
+            command_context_registry,
+            Default::default(),
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_turn_controlled(
+        &self,
+        user_id: &str,
+        chat_id: &str,
+        message_id: &str,
+        cancel_token: CancellationToken,
+        builder: Box<dyn ConversationBuilder>,
+        tool_filters: &[ToolFilter],
+        command_context_registry: Option<Arc<CommandRegistry>>,
+        controls: crate::inference::RuntimeControls,
+    ) -> bool {
         let chat = self.chat_service.find_chat(chat_id).await.ok().flatten();
         let agent_name = match chat.as_ref() {
             Some(chat) => self
@@ -161,9 +186,9 @@ impl Harness {
             tool_filters,
             command_context_registry,
             execution,
-            Default::default(),
+            controls,
         )
-        .await;
+        .await
     }
 
     /// Runtime-owned execution including final canonical persistence. The report
@@ -181,7 +206,7 @@ impl Harness {
         command_context_registry: Option<Arc<CommandRegistry>>,
         execution: NewExecution,
         controls: crate::inference::RuntimeControls,
-    ) {
+    ) -> bool {
         let _execution = self.execution_registry.start(user_id, execution);
         let report = controls.report();
         report.record_run(async {
@@ -200,6 +225,7 @@ impl Harness {
         let state = crate::inference::controls::outcome(
             outcome.as_ref().map(|outcome| &outcome.inference),
         );
+        let paused = matches!(&outcome, Ok(AgentLoopOutcome { inference: InferenceResponse::ExternalToolPending { .. }, .. }));
         let state = match self.finalize(message_id, user_id, outcome).await {
             Ok(()) => {
                 if matches!(state, frona_harness::RunOutcome::Completed) && cancel_token.is_cancelled()
@@ -220,8 +246,8 @@ impl Harness {
                 }
             }
         };
-        ((), state)
-        }).await;
+        (paused, state)
+        }).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -439,10 +465,20 @@ impl Harness {
                     });
                 }
                 Ok(CommandOutcome::End) => {
-                    self.chat_service
+                    // A silent command such as /clear may delete its own placeholder.
+                    match self
+                        .chat_service
                         .cancel_agent_message(response.clone())
                         .await
-                        .map_err(crate::inference::controls::required_write_error)?;
+                    {
+                        Ok(_) => {}
+                        Err(AppError::NotFound(_)) => {
+                            self.chat_service.broadcast_chat_cancelled(&chat)
+                        }
+                        Err(error) => {
+                            return Err(crate::inference::controls::required_write_error(error));
+                        }
+                    }
                     return Ok(AgentLoopOutcome {
                         inference: InferenceResponse::Handled,
                         response,
@@ -530,10 +566,11 @@ impl Harness {
             &rig_history,
             &system_prompt,
             &model_group,
-            &crate::inference::tool_loop::to_rig_tool_definitions(
-                tool_registry.definitions(),
-                tool_registry.mcp_bridge_mode(),
-            ),
+            &crate::inference::tool_loop::chat_tool_definitions(
+                &tool_registry,
+                &self.chat_service,
+                &tool_ctx,
+            )?,
             input_token_estimate,
         )?;
         let mut inference = crate::inference::inference_in_scope(
@@ -582,29 +619,113 @@ impl Harness {
         message_id: &str,
         cancel_token: CancellationToken,
     ) -> Result<(), AppError> {
-        let generation = self
+        let mailbox = self.active_sessions.follow_ups.mailbox(chat_id);
+        let mut admission = mailbox.lock().await;
+        if self
             .active_sessions
             .generation(chat_id, &cancel_token)
-            .await;
-        let builder = Box::new(DefaultConversationBuilder {
-            user_service: self.user_service.clone(),
-            storage_service: self.storage_service.clone(),
-            agent_service: self.agent_service.clone(),
-        });
-        self.run_turn(
-            user_id,
-            chat_id,
-            message_id,
-            cancel_token,
-            builder,
-            &[],
-            None,
-        )
+            .await
+            .is_none()
+        {
+            return Ok(());
+        }
+        admission.start(message_id.to_owned());
+        drop(admission);
+        self.drive_chat(user_id, chat_id, message_id, cancel_token, mailbox)
+            .await
+    }
+
+    pub(crate) async fn drive_chat(
+        &self,
+        user_id: &str,
+        chat_id: &str,
+        message_id: &str,
+        mut cancel: CancellationToken,
+        mailbox: Arc<tokio::sync::Mutex<crate::core::follow_ups::Mailbox>>,
+    ) -> Result<(), AppError> {
+        let Some(owner) = self.active_sessions.generation(chat_id, &cancel).await else {
+            return Ok(());
+        };
+        let mut generation = Some(owner);
+        let mut current = message_id.to_owned();
+        let result = async {
+            loop {
+                let controls = {
+                    let admission = mailbox.lock().await;
+                    if self.active_sessions.generation(chat_id, &cancel).await != generation
+                        || admission.active.as_deref() != Some(&current)
+                    {
+                        break;
+                    }
+                    if let Some(next) = self
+                        .chat_service
+                        .pending_follow_ups(Some(chat_id))
+                        .await?
+                        .first()
+                    {
+                        admission.signal(next.input.delivery);
+                    }
+                    admission.controls.clone()
+                };
+                let paused = self
+                    .run_turn_controlled(
+                        user_id,
+                        chat_id,
+                        &current,
+                        cancel.clone(),
+                        Box::new(DefaultConversationBuilder {
+                            user_service: self.user_service.clone(),
+                            storage_service: self.storage_service.clone(),
+                            agent_service: self.agent_service.clone(),
+                        }),
+                        &[],
+                        None,
+                        controls,
+                    )
+                    .await;
+                let mut admission = mailbox.lock().await;
+                if admission.active.as_deref() != Some(&current)
+                    || self.active_sessions.generation(chat_id, &cancel).await != generation
+                {
+                    break;
+                }
+                if paused {
+                    admission.active = None;
+                    break;
+                }
+                let Some(next) = self
+                    .chat_service
+                    .pending_follow_ups(Some(chat_id))
+                    .await?
+                    .into_iter()
+                    .next()
+                else {
+                    admission.active = None;
+                    break;
+                };
+                let delivery = next.input.delivery;
+                let response = self.chat_service.activate_follow_up(&next).await?;
+                admission.active = Some(response.id.clone());
+                admission.controls = match delivery {
+                    crate::core::follow_ups::Delivery::Steer => admission.controls.continuation(),
+                    crate::core::follow_ups::Delivery::Queue => Default::default(),
+                };
+                if cancel.is_cancelled() || delivery == crate::core::follow_ups::Delivery::Queue {
+                    self.active_sessions
+                        .remove_generation(chat_id, generation)
+                        .await;
+                    cancel = self.active_sessions.register(chat_id).await;
+                    generation = self.active_sessions.generation(chat_id, &cancel).await;
+                }
+                current = response.id;
+            }
+            Ok(())
+        }
         .await;
         self.active_sessions
             .remove_generation(chat_id, generation)
             .await;
-        Ok(())
+        result
     }
 
     /// Does NOT spawn a resume - the caller dispatches via
@@ -728,7 +849,31 @@ impl Harness {
         if let Err(error) = self.chat_service.interrupt_application_runs().await {
             tracing::error!(%error, "Failed to finalize interrupted application runs");
         }
-        let executing: Vec<Message> = self.chat_service.find_executing_chat_messages().await;
+        let mut executing: Vec<Message> = self.chat_service.find_executing_chat_messages().await;
+        match self.chat_service.pending_follow_ups(None).await {
+            Ok(pending) => {
+                for queued in pending {
+                    if executing.iter().any(|m| m.chat_id == queued.chat_id) {
+                        continue;
+                    }
+                    match self
+                        .chat_service
+                        .find_paused_message_for_chat(&queued.chat_id)
+                        .await
+                    {
+                        Ok(None) => match self.chat_service.activate_follow_up(&queued).await {
+                            Ok(response) => executing.push(response),
+                            Err(error) => {
+                                tracing::error!(%error,"Failed to recover queued follow-up")
+                            }
+                        },
+                        Ok(Some(_)) => (),
+                        Err(error) => tracing::error!(%error,"Failed to inspect paused follow-up"),
+                    }
+                }
+            }
+            Err(error) => tracing::error!(%error,"Failed to load queued follow-ups"),
+        }
         if executing.is_empty() {
             return;
         }

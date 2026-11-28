@@ -1325,6 +1325,8 @@ async fn agent_model_fallback_covers_api_tasks_and_heartbeats() {
 #[tokio::test]
 async fn harness_dispatches_clear_after_normal_session_build() {
     let app = App::new().await;
+    let mut events = app.fixture.state.broadcast_service.subscribe_raw();
+    app.db.query("CREATE chat_follow_up:delivered SET chat_id = 'chat', delivered = true; CREATE chat_follow_up:queued SET chat_id = 'chat', delivered = false;").await.unwrap().check().unwrap();
     let request = row("active", 1, MessageRole::User, "ordinary request");
     app.messages().create(&request).await.unwrap();
     app.command_rows("clear").await;
@@ -1347,6 +1349,31 @@ async fn harness_dispatches_clear_after_normal_session_build() {
         frona::inference::InferenceResponse::Handled
     ));
     assert!(app.messages().find_by_id("active").await.unwrap().is_none());
+    let receipts: Vec<String> = app
+        .db
+        .query("SELECT VALUE meta::id(id) FROM chat_follow_up")
+        .await
+        .unwrap()
+        .take(0)
+        .unwrap();
+    assert_eq!(receipts, ["queued"]);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(event) = events.recv().await {
+            if event.chat_id.as_deref() == Some("chat")
+                && matches!(
+                    event.kind,
+                    frona::chat::broadcast::BroadcastEventKind::Inference(
+                        frona::inference::InferenceEventKind::Cancelled { .. }
+                    )
+                )
+            {
+                return;
+            }
+        }
+        panic!("event stream closed before cancellation");
+    })
+    .await
+    .unwrap();
     assert_eq!(app.summary_calls(), 0);
     assert_eq!(app.inference_calls(), 0);
 }
@@ -1919,7 +1946,7 @@ async fn compaction_reuses_conversation_model_and_ignores_legacy_groups() {
                     .iter()
                     .map(|tool| tool.name.as_str())
                     .collect::<std::collections::BTreeSet<_>>(),
-                ["mcpctl", "read", "write"].into_iter().collect()
+                ["mcpctl", "read", "wait", "write"].into_iter().collect()
             );
             let builder = make_builder();
             let mut session = ChatSessionContext::build(
@@ -2952,7 +2979,7 @@ async fn only_latest_final_tool_turn_counts_and_initial_tool_request_keeps_full_
             .iter()
             .map(|tool| tool.name.as_str())
             .collect::<std::collections::BTreeSet<_>>(),
-        ["mcpctl", "read"].into_iter().collect()
+        ["mcpctl", "read", "wait"].into_iter().collect()
     );
     let outgoing = serde_json::to_string(&app.model.histories()[0]).unwrap();
     assert!(outgoing.contains("old-2"));

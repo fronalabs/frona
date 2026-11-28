@@ -123,6 +123,28 @@ pub fn extract_reasoning(contents: &[AssistantContent]) -> Option<Reasoning> {
     })
 }
 
+pub(crate) fn chat_tool_definitions(
+    tool_registry: &AgentToolRegistry,
+    chat_service: &crate::chat::service::ChatService,
+    ctx: &InferenceContext,
+) -> Result<Vec<RigToolDefinition>, AppError> {
+    let mut rig_tools =
+        to_rig_tool_definitions(tool_registry.definitions(), tool_registry.mcp_bridge_mode());
+    if rig_tools.iter().any(|tool| tool.name.as_str() == "wait") {
+        return Err(AppError::Validation(
+            "The tool name 'wait' is reserved for polling chat executions".into(),
+        ));
+    }
+    if !rig_tools.is_empty()
+        || chat_service
+            .executions
+            .has_handles(&ctx.user.id, &active_chat(ctx)?.id)
+    {
+        rig_tools.push(crate::tool::chat_executions::wait_definition());
+    }
+    Ok(rig_tools)
+}
+
 pub(crate) fn to_rig_tool_definitions(
     defs: &[ToolDefinition],
     exclude_mcp: bool,
@@ -218,20 +240,7 @@ pub async fn run_tool_loop_controlled(
         steer: controls.steering_token(),
     };
     use frona_harness::{Conversation, ExecutionStop};
-    let mut rig_tools =
-        to_rig_tool_definitions(tool_registry.definitions(), tool_registry.mcp_bridge_mode());
-    if rig_tools.iter().any(|tool| tool.name.as_str() == "wait") {
-        return Err(AppError::Validation(
-            "The tool name 'wait' is reserved for polling chat executions".into(),
-        ));
-    }
-    if !rig_tools.is_empty()
-        || chat_service
-            .executions
-            .has_handles(&ctx.user.id, &active_chat(ctx)?.id)
-    {
-        rig_tools.push(crate::tool::chat_executions::wait_definition());
-    }
+    let rig_tools = chat_tool_definitions(tool_registry, chat_service, ctx)?;
     let recording =
         crate::chat::service::history::MessageHistoryBinding::new(chat_service, ctx, message_id)
             .await?
@@ -260,6 +269,15 @@ pub async fn run_tool_loop_controlled(
         model_group.inference.max_tool_turns
     };
     for turn in 0..turns {
+        if controls.handoff_requested() && !cancellation.is_cancelled() {
+            conversation.finish().await.map_err(conversation_error)?;
+            return Ok(ToolLoopOutcome::Completed {
+                text: String::new(),
+                attachments: all_attachments,
+                lifecycle_event: None,
+                reasoning: None,
+            });
+        }
         if ctx.shutdown_token.is_cancelled() {
             return shutdown(
                 &mut conversation,

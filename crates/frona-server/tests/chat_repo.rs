@@ -380,7 +380,7 @@ fn test_task(user_id: &str, agent_id: &str, chat_id: Option<&str>) -> Task {
 async fn test_cascade_delete_chat_removes_messages() {
     let db = test_db().await;
     let chat_repo = SurrealChatRepo::new(db.clone());
-    let msg_repo = SurrealMessageRepo::new(db);
+    let msg_repo = SurrealMessageRepo::new(db.clone());
 
     let chat = test_chat("user-1", "system", None);
     chat_repo.create(&chat).await.unwrap();
@@ -395,7 +395,16 @@ async fn test_cascade_delete_chat_removes_messages() {
         .unwrap();
     assert_eq!(msg_repo.find_by_chat_id(&chat.id).await.unwrap().len(), 2);
 
+    db.query("CREATE chat_follow_up SET chat_id = $chat, delivered = false; CREATE chat_follow_up SET chat_id = $chat, delivered = true;")
+        .bind(("chat", chat.id.clone())).await.unwrap().check().unwrap();
     chat_repo.delete(&chat.id).await.unwrap();
+    let receipts: Vec<String> = db
+        .query("SELECT VALUE meta::id(id) FROM chat_follow_up")
+        .await
+        .unwrap()
+        .take(0)
+        .unwrap();
+    assert!(receipts.is_empty());
 
     assert!(msg_repo.find_by_chat_id(&chat.id).await.unwrap().is_empty());
 }

@@ -33,6 +33,10 @@ pub fn router() -> Router<AppState> {
             "/api/chats/{chat_id}/tool-calls/resolve",
             post(resolve_tool_calls),
         )
+        .route(
+            "/api/chats/{chat_id}/follow-ups",
+            get(stream::active_turn).post(stream::follow_up),
+        )
         .route("/api/chats/{chat_id}/cancel", post(cancel_generation))
         .route("/api/stream", get(event_stream))
         .route("/api/messages/{id}", axum::routing::patch(patch_message))

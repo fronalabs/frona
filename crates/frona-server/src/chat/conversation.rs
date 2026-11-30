@@ -36,6 +36,7 @@ use super::{
 pub struct PersistentConversation {
     chat_id: String,
     stored_messages: Vec<Message>,
+    stored_calls: Vec<crate::inference::tool_call::ToolCall>,
     model_history: ModelConversationHistory,
     input_token_estimate: Option<InputTokenEstimate>,
     compacted: bool,
@@ -58,27 +59,137 @@ pub struct ChatHistoryReader<'a> {
     pub context: &'a ConversationContext,
 }
 
-#[async_trait::async_trait]
-impl frona_harness::persistence::HistoryReader for ChatHistoryReader<'_> {
-    type Error = AppError;
+pub(crate) fn chat_session_id(chat: &str) -> uuid::Uuid {
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("frona/chat/{chat}").as_bytes(),
+    )
+}
 
-    async fn read_messages(&self) -> Result<Vec<rig_core::completion::Message>, AppError> {
+impl ChatHistoryReader<'_> {
+    async fn authorized_prefix(&self) -> Result<PersistentConversation, AppError> {
         self.service
             .get_chat(&self.context.user_id, self.chat_id)
             .await?;
-        let loaded = PersistentConversation::load(
+        PersistentConversation::load(
             self.service,
             self.chat_id,
             self.through_message,
             self.builder,
             self.context,
         )
-        .await?;
-        Ok(loaded.into_model_history().history)
+        .await
+    }
+}
+
+#[async_trait::async_trait]
+impl frona_harness::persistence::HistoryReader for ChatHistoryReader<'_> {
+    type Error = AppError;
+
+    async fn read_messages(&self) -> Result<Vec<rig_core::completion::Message>, AppError> {
+        Ok(self.authorized_prefix().await?.into_model_history().history)
+    }
+}
+
+/// Historical chats retain the original authorized provider projection. Legacy
+/// rows lack SDK admission records and therefore supply no recoverable actions.
+#[async_trait::async_trait]
+impl frona_harness::persistence::SessionHistoryReader for ChatHistoryReader<'_> {
+    async fn load(
+        &mut self,
+    ) -> Result<frona_harness::session::SessionHistory, frona_harness::session::SessionHistoryError>
+    {
+        let source = |e: AppError| frona_harness::session::SessionHistoryError::Source(Box::new(e));
+        self.service
+            .get_chat(&self.context.user_id, self.chat_id)
+            .await
+            .map_err(source)?;
+        if let Some(history) =
+            super::service::session_store::ChatSessionStore::read(self.service, self.chat_id)
+                .await?
+        {
+            if self.through_message.is_some() {
+                return Err(frona_harness::session::SessionHistoryError::Invalid(
+                    "Use a session event cursor for a managed chat prefix".into(),
+                ));
+            }
+            return Ok(history);
+        }
+        self.service
+            .ensure_legacy_session_idle(self.chat_id)
+            .await
+            .map_err(source)?;
+        let legacy = PersistentConversation::load(
+            self.service,
+            self.chat_id,
+            self.through_message,
+            self.builder,
+            self.context,
+        )
+        .await
+        .map_err(source)?;
+        let archive = legacy.into_archive();
+        let mut history =
+            frona_harness::session::SessionHistory::empty(chat_session_id(self.chat_id));
+        history.archive = archive;
+        Ok(history)
     }
 }
 
 impl PersistentConversation {
+    fn into_archive(self) -> frona_harness::session::ArchivedTranscript {
+        use std::collections::HashMap;
+        let rows: HashMap<_, _> = self
+            .stored_messages
+            .iter()
+            .map(|row| (row.id.as_str(), row))
+            .collect();
+        let mut warnings = std::collections::BTreeSet::new();
+        let mut calls = Vec::new();
+        for row in &self.stored_messages {
+            if row.role == super::message::models::MessageRole::Agent
+                && row.provider_turns.is_empty()
+            {
+                warnings.insert(format!(
+                    "Message {} predates native provider response capture",
+                    row.id
+                ));
+            }
+        }
+        for call in self.stored_calls {
+            let Some(owner) = rows.get(call.message_id.as_str()) else {
+                continue;
+            };
+            let prefix = format!("{}-{}-", call.message_id, call.turn);
+            let slot = call.id.strip_prefix(&prefix).and_then(|n| n.parse().ok());
+            if slot.is_none() || !owner.provider_turns.contains_key(&call.turn.to_string()) {
+                warnings.insert(format!(
+                    "Original proposal order or native content is unavailable for call {}",
+                    call.id
+                ));
+            }
+            calls.push(frona_harness::session::ArchivedToolCall {
+                id: call.id,
+                message_id: call.message_id,
+                response: call.turn,
+                slot,
+                provider_call_id: call.provider_call_id,
+            });
+        }
+        let transcript = self.model_history;
+        frona_harness::session::ArchivedTranscript {
+            messages: transcript.history,
+            rows: transcript
+                .row_ids
+                .into_iter()
+                .zip(transcript.row_ends)
+                .collect(),
+            summary_end: transcript.summary_end,
+            tool_calls: calls,
+            replay_warnings: warnings.into_iter().collect(),
+        }
+    }
+
     /// Load only through the requested persisted row, excluding later arrivals.
     /// Builders keep ownership of attachments, cross-agent projection, and frozen
     /// processed text. Summary context is loaded by signature, never recollected.
@@ -116,6 +227,7 @@ impl PersistentConversation {
         Ok(Self {
             chat_id: chat_id.into(),
             stored_messages,
+            stored_calls: tool_calls,
             model_history,
             input_token_estimate: None,
             compacted: false,

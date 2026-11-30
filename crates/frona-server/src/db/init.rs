@@ -220,6 +220,20 @@ pub async fn setup_schema(db: &Surreal<Db>) -> Result<(), surrealdb::Error> {
         DEFINE INDEX IF NOT EXISTS idx_pcb_lookup ON TABLE principal_credential_binding COLUMNS user_id, principal.kind, principal.id, query;
         DEFINE INDEX IF NOT EXISTS idx_pcb_chat ON TABLE principal_credential_binding COLUMNS scope.Chat.chat_id;
 
+        DEFINE TABLE IF NOT EXISTS chat_import_revision SCHEMALESS;
+        DEFINE EVENT IF NOT EXISTS cascade_delete_chat_import_revision ON TABLE chat
+          WHEN $event = 'DELETE' THEN (DELETE type::record('chat_import_revision', meta::id($before.id)));
+        DEFINE TABLE IF NOT EXISTS chat_session_owner SCHEMALESS;
+        DEFINE EVENT IF NOT EXISTS cascade_delete_chat_owner ON TABLE chat
+          WHEN $event = 'DELETE' THEN (DELETE type::record('chat_session_owner', meta::id($before.id)));
+        DEFINE TABLE IF NOT EXISTS chat_session SCHEMALESS;
+        DEFINE TABLE IF NOT EXISTS chat_session_event SCHEMALESS;
+        DEFINE INDEX IF NOT EXISTS idx_chat_session_event ON chat_session_event FIELDS chat_id, sequence UNIQUE;
+        DEFINE EVENT IF NOT EXISTS cascade_delete_chat_session ON TABLE chat
+          WHEN $event = 'DELETE' THEN (DELETE type::record('chat_session', meta::id($before.id)));
+        DEFINE EVENT IF NOT EXISTS cascade_delete_chat_session_events ON TABLE chat_session
+          WHEN $event = 'DELETE' THEN (DELETE chat_session_event WHERE chat_id = meta::id($before.id));
+
         DEFINE TABLE IF NOT EXISTS chat_follow_up SCHEMALESS;
         DEFINE INDEX IF NOT EXISTS idx_follow_up_chat ON chat_follow_up FIELDS chat_id, delivered, created_at;
         DEFINE TABLE IF NOT EXISTS tool_call SCHEMALESS;
@@ -304,7 +318,21 @@ pub async fn setup_schema(db: &Surreal<Db>) -> Result<(), surrealdb::Error> {
         ";
 
     let cascade_events = build_cascade_user_delete_events();
-    let schema = format!("{static_schema}\n{cascade_events}");
+    // A writer importing a legacy transcript must see changes to any of its
+    // constituent rows, including a tool result on an older message.
+    let mut import_events = String::new();
+    for table in ["message", "tool_call", "chat_summary", "chat_follow_up"] {
+        import_events.push_str(&format!("
+            DEFINE EVENT IF NOT EXISTS track_legacy_{table}_revision ON TABLE {table} THEN {{
+                LET $chat = $after.chat_id ?? $before.chat_id;
+                IF $chat != NONE AND record::exists(type::record('chat',$chat))
+                    AND !record::exists(type::record('chat_session',$chat)) {{
+                    UPSERT type::record('chat_import_revision',$chat) SET revision=type::string(rand::uuid());
+                }};
+            }};
+        "));
+    }
+    let schema = format!("{static_schema}\n{cascade_events}\n{import_events}");
 
     db.query(schema).await?.check()?;
 

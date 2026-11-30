@@ -3239,7 +3239,7 @@ async fn persistent_request_preserves_native_ids_signatures_system_and_mixed_res
         agent_id: app.chat.agent_id.clone(),
         model_config: group.main.clone(),
     };
-    let reader = frona::chat::conversation::ChatHistoryReader {
+    let mut reader = frona::chat::conversation::ChatHistoryReader {
         service: &app.chat_service,
         chat_id: "chat",
         through_message: Some("source"),
@@ -3250,6 +3250,26 @@ async fn persistent_request_preserves_native_ids_signatures_system_and_mixed_res
         .await
         .unwrap();
     assert_eq!(messages, native);
+    let history = frona_harness::persistence::SessionHistoryReader::load(&mut reader)
+        .await
+        .unwrap();
+    assert_eq!(history.archive.messages, native);
+    assert_eq!(history.archive.rows, [("source".to_owned(), native.len())]);
+    assert!(history.restore().await.unwrap().is_none());
+    let other_user = ConversationContext {
+        user_id: "other-user".into(),
+        agent_id: context.agent_id.clone(),
+        model_config: context.model_config.clone(),
+    };
+    let mut unauthorized = frona::chat::conversation::ChatHistoryReader {
+        context: &other_user,
+        ..reader
+    };
+    assert!(
+        frona_harness::persistence::SessionHistoryReader::load(&mut unauthorized)
+            .await
+            .is_err()
+    );
     let scope = helpers::mock_context();
     for _ in 0..2 {
         let mut conversation = PersistentConversation::load(
@@ -3746,4 +3766,549 @@ async fn cancellation_during_final_runtime_write_keeps_durable_evidence_but_repo
             "durable completion cannot be rolled back by late cancellation"
         );
     }
+}
+
+#[tokio::test]
+async fn sdk_history_loads_empty_chat_and_reports_unrecoverable_legacy_work() {
+    use frona::chat::conversation::ChatHistoryReader;
+    use frona_harness::persistence::SessionHistoryReader;
+    let app = App::new().await;
+    let builder = app.builder();
+    let context = ConversationContext {
+        user_id: app.user.id.clone(),
+        agent_id: app.chat.agent_id.clone(),
+        model_config: helpers::test_model_group().main,
+    };
+    let mut reader = ChatHistoryReader {
+        service: &app.chat_service,
+        chat_id: &app.chat.id,
+        through_message: None,
+        builder: builder.as_ref(),
+        context: &context,
+    };
+    let history = reader.load().await.unwrap();
+    assert!(history.turns.is_empty());
+    assert!(history.archive.rows.is_empty());
+    assert!(history.restore().await.unwrap().is_none());
+
+    let request = uuid::Uuid::now_v7();
+    app.db.query("CREATE type::record('chat_follow_up',$id) SET chat_id=$chat,input=$input,delivered=false,created_at=time::now()")
+        .bind(("id",request.to_string())).bind(("chat",app.chat.id.clone()))
+        .bind(("input",serde_json::json!({"request_id":request,"target":"a","delivery":"queue","content":"queued"})))
+        .await.unwrap().check().unwrap();
+    let error = reader.load().await.unwrap_err().to_string();
+    assert!(error.contains("undelivered"), "{error}");
+    let mut parked = row("parked", 0, MessageRole::Agent, "confirm?");
+    parked.status = Some(MessageStatus::Paused);
+    app.messages().create(&parked).await.unwrap();
+    let error = reader.load().await.unwrap_err().to_string();
+    assert!(error.contains("parked"), "{error}");
+}
+
+#[tokio::test]
+async fn sdk_history_restores_the_compacted_prefix_and_signed_database_tool_pair() {
+    use frona_harness::persistence::{HistoryReader, SessionHistoryReader};
+    use rig_core::completion::message::{ToolCall, ToolFunction};
+    let app = App::new().await;
+    let covered = row("covered", 0, MessageRole::User, "already summarized");
+    app.messages().create(&covered).await.unwrap();
+    app.summaries()
+        .create(&frona::chat::models::ChatSummary {
+            agent_context_signature: covered.agent_context_signature.clone(),
+            id: "summary".into(),
+            user_id: app.user.id.clone(),
+            chat_id: app.chat.id.clone(),
+            content: "frozen summary".into(),
+            compacted_until: covered.created_at,
+            item_count: 1,
+            created_at: covered.created_at,
+            updated_at: covered.created_at,
+        })
+        .await
+        .unwrap();
+    let mut answer = row("answer", 1, MessageRole::Agent, "done");
+    answer.agent_id = Some(app.chat.agent_id.clone());
+    answer.status = Some(MessageStatus::Completed);
+    let mut action = tool(&answer, "exact result", 0);
+    action.id = "answer-0-0".into();
+    let proposal = AssistantContent::ToolCall(ToolCall::from_wire(
+        action.provider_call_id.as_str(),
+        ToolFunction::new(
+            action.name.clone().try_into().unwrap(),
+            action.arguments.clone(),
+        ),
+    ))
+    .with_native(serde_json::json!({"id":"item-9","thoughtSignature":"signed material"}));
+    let assistant = rig_core::message::AssistantMessage::new(vec![proposal])
+        .with_origin(rig_core::message::Origin::new("mock", "mock", "model"));
+    answer
+        .provider_turns
+        .insert("0".into(), serde_json::to_value(&assistant).unwrap());
+    app.messages().create(&answer).await.unwrap();
+    SurrealRepo::new(app.db.clone())
+        .create(&action)
+        .await
+        .unwrap();
+    let builder = app.builder();
+    let context = ConversationContext {
+        user_id: app.user.id.clone(),
+        agent_id: app.chat.agent_id.clone(),
+        model_config: helpers::test_model_group().main,
+    };
+    let mut reader = frona::chat::conversation::ChatHistoryReader {
+        service: &app.chat_service,
+        chat_id: &app.chat.id,
+        through_message: None,
+        builder: builder.as_ref(),
+        context: &context,
+    };
+    let history = reader.load().await.unwrap();
+    assert_eq!(
+        history.archive.messages,
+        reader.read_messages().await.unwrap()
+    );
+    assert_eq!(history.archive.rows.len(), 1);
+    assert_eq!(history.archive.rows[0].0, answer.id);
+    assert!(history.archive.summary_end > 0);
+    let native = serde_json::to_string(&history.archive.messages).unwrap();
+    for expected in ["frozen summary", "signed material", "exact result"] {
+        assert!(native.contains(expected));
+    }
+    assert_eq!(history.archive.tool_calls[0].id, action.id);
+    assert_eq!(history.archive.tool_calls[0].slot, Some(0));
+    assert!(history.restore().await.unwrap().is_none());
+
+    // The original chat still owns a legacy approval even when its message looks terminal.
+    app.db.query("UPDATE type::record('tool_call',$id) SET hitl=$hitl").bind(("id",action.id))
+        .bind(("hitl",serde_json::from_value::<frona::inference::hitl::Hitl>(serde_json::json!({"status":"pending","prompt":"Allow?","url":"/approve","request":{"type":"Question","data":{"options":[]}}})).unwrap()))
+        .await.unwrap().check().unwrap();
+    let error = reader.load().await.unwrap_err().to_string();
+    assert!(error.contains("pending approval"), "{error}");
+}
+
+#[tokio::test]
+async fn sdk_history_round_trips_through_the_surreal_session_hook() {
+    use frona::chat::{conversation::ChatHistoryReader, service::session_store::ChatSessionStore};
+    use frona_harness::{
+        inference::{ModelOutput, UsageReport},
+        persistence::SessionHistoryReader,
+        session::TurnState,
+    };
+    struct Echo(std::sync::atomic::AtomicUsize);
+    #[async_trait::async_trait]
+    impl frona_harness::inference::ModelAdapter for Echo {
+        fn capabilities(&self) -> frona_harness::inference::Capabilities {
+            frona_harness::inference::Capabilities {
+                tools: true,
+                ..Default::default()
+            }
+        }
+        async fn generate(
+            &self,
+            _: frona_harness::inference::ModelRequest,
+            _: Option<tokio::sync::mpsc::Sender<frona_harness::inference::provider::StreamToken>>,
+        ) -> Result<ModelOutput, frona_harness::inference::InferenceError> {
+            Ok(ModelOutput::new(
+                if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    vec![AssistantContent::ToolCall(
+                        rig_core::message::ToolCall::from_wire(
+                            "proposal",
+                            rig_core::message::ToolFunction::new(
+                                "deploy".try_into().unwrap(),
+                                serde_json::json!({}),
+                            ),
+                        ),
+                    )]
+                } else {
+                    vec![AssistantContent::text("answer")]
+                },
+                UsageReport::Unavailable,
+            ))
+        }
+    }
+    let app = App::new().await;
+    let builder = app.builder();
+    let context = ConversationContext {
+        user_id: app.user.id.clone(),
+        agent_id: app.chat.agent_id.clone(),
+        model_config: helpers::test_model_group().main,
+    };
+    let reader = || ChatHistoryReader {
+        service: &app.chat_service,
+        chat_id: &app.chat.id,
+        through_message: None,
+        builder: builder.as_ref(),
+        context: &context,
+    };
+    let sdk = frona_harness::harness::Harness::new(
+        frona_harness::inference::Model::from_adapter("fixture", "echo", Echo(Default::default()))
+            .unwrap(),
+    );
+    let mut tools = frona_harness::tools::ToolRegistry::default();
+    let attachment = Attachment {
+        owner: "agent".into(),
+        path: "report.txt".into(),
+        filename: "report.txt".into(),
+        size_bytes: 42,
+        content_type: "text/plain".into(),
+        url: None,
+    };
+    let result_attachment = attachment.clone();
+    use frona_harness::tools::Tool as _;
+    tools.register(frona_harness::tools::tool("deploy","deploy", |_:serde_json::Value| async {
+        let hitl = frona::inference::hitl::Hitl {request_id: None,
+            prompt:"Deploy?".into(),url:"/approve".into(),request:frona::inference::hitl::HitlRequest::Question{options:vec!["yes".into()]},status:frona::inference::tool_call::ToolStatus::Pending,response:None,delivery:None};
+        Ok(frona_harness::tools::ToolOutcome::PendingInput { prompt: hitl.prompt.clone(), request: serde_json::to_value(hitl).unwrap() })
+    }).unwrap().with_resume(move |_,decision| {
+        let attachment = result_attachment.clone();
+        async move {
+            assert_eq!(decision,serde_json::json!({"type":"Approval","data":true}));
+            Ok(frona_harness::tools::ToolOutput::text("deployed").with_metadata(serde_json::json!({"frona_effects":{
+                "text":"deployed","success":true,"duration_ms":31,"attachments":[attachment],"pending_external":false}})))
+        }
+    })).unwrap();
+    let session = sdk
+        .session()
+        .tools(tools)
+        .open(ChatSessionStore::open(reader()).await.unwrap())
+        .await
+        .unwrap();
+    let mut input = frona_harness::session::Input::from("expanded hello");
+    input.metadata = Some(
+        serde_json::json!({"content":"hello","attachments":[attachment],"processed_content":"expanded hello"}),
+    );
+    let turn = session.send(input).await.unwrap();
+    let mut feed = session.events(0);
+    let request_id = loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), feed.next())
+            .await
+            .unwrap()
+            .unwrap();
+        if let frona_harness::harness::hooks::HarnessEvent::Hitl(e) = event {
+            break e.data.request_id;
+        }
+    };
+    let reopened = reader().load().await.unwrap();
+    assert_eq!(reopened.external_requests[0].id, request_id);
+    let pending = app
+        .chat_service
+        .find_pending_tool_call(&app.chat.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.hitl.unwrap().prompt, "Deploy?");
+    app.chat_service
+        .set_hitl_delivery(
+            &pending.id,
+            frona::inference::hitl::HitlDelivery {
+                channel_id: "channel".into(),
+                external_message_id: "delivery-9".into(),
+                delivered_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    session
+        .resolve(
+            &request_id,
+            serde_json::json!({"type":"Approval","data":true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        turn.wait_until_finished().await.unwrap(),
+        TurnState::Completed {
+            answer: "answer".into()
+        }
+    );
+    let memory = session.history().await;
+    let loaded = reader().load().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&loaded).unwrap(),
+        serde_json::to_value(&memory).unwrap()
+    );
+    let rows = app
+        .chat_service
+        .get_stored_messages(&app.chat.id)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, loaded.turns[0].user_message_id);
+    assert_eq!(
+        rows[1].id,
+        *loaded.turns[0].assistant_message_id.as_ref().unwrap()
+    );
+    assert_eq!(rows[1].content, "answer");
+    assert_eq!(rows[1].provider_turns.len(), 2);
+    assert_eq!(rows[0].attachments, [attachment.clone()]);
+    assert_eq!(rows[0].content, "hello");
+    assert_eq!(rows[1].attachments, [attachment]);
+    let calls = app.chat_service.get_tool_calls(&app.chat.id).await.unwrap();
+    assert_eq!(calls[0].duration_ms, 31);
+    assert_eq!(
+        calls[0]
+            .hitl
+            .as_ref()
+            .unwrap()
+            .delivery
+            .as_ref()
+            .unwrap()
+            .external_message_id,
+        "delivery-9"
+    );
+    assert_eq!(
+        calls[0].hitl.as_ref().unwrap().status,
+        frona::inference::tool_call::ToolStatus::Resolved
+    );
+    // Invalid callbacks fail before the cursor or any visible row advances.
+    use frona_harness::harness::hooks::{Event, EventId, HarnessHook, InputEvent};
+    let mut store = ChatSessionStore::open(reader()).await.unwrap();
+    assert!(
+        store
+            .on_input(&Event {
+                id: EventId {
+                    session: loaded.conversation_id,
+                    sequence: loaded.next_event_sequence
+                },
+                turn: Some("absent".into()),
+                data: InputEvent::Delivered {
+                    message_id: "absent".into(),
+                    position: 0
+                }
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        reader().load().await.unwrap().next_event_sequence,
+        loaded.next_event_sequence
+    );
+}
+
+#[tokio::test]
+async fn sdk_history_keeps_each_steering_message_and_the_final_reply_owner() {
+    use frona::chat::{conversation::ChatHistoryReader, service::session_store::ChatSessionStore};
+    use frona_harness::{
+        inference::{ModelOutput, UsageReport},
+        persistence::SessionHistoryReader,
+        session::TurnState,
+    };
+    use tokio::sync::Notify;
+    struct Gate {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl frona_harness::inference::ModelAdapter for Gate {
+        fn capabilities(&self) -> frona_harness::inference::Capabilities {
+            Default::default()
+        }
+        async fn generate(
+            &self,
+            req: frona_harness::inference::ModelRequest,
+            _: Option<tokio::sync::mpsc::Sender<frona_harness::inference::provider::StreamToken>>,
+        ) -> Result<ModelOutput, frona_harness::inference::InferenceError> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                self.entered.notify_one();
+                self.release.notified().await;
+            } else {
+                let len = req.messages.len();
+                assert_eq!(
+                    req.messages[len - 2..],
+                    [RigMessage::user("B"), RigMessage::user("C")]
+                );
+            }
+            Ok(ModelOutput::new(
+                vec![AssistantContent::text("response")],
+                UsageReport::Unavailable,
+            ))
+        }
+    }
+    let app = App::new().await;
+    let builder = app.builder();
+    let ctx = ConversationContext {
+        user_id: app.user.id.clone(),
+        agent_id: app.chat.agent_id.clone(),
+        model_config: helpers::test_model_group().main,
+    };
+    let reader = || ChatHistoryReader {
+        service: &app.chat_service,
+        chat_id: &app.chat.id,
+        through_message: None,
+        builder: builder.as_ref(),
+        context: &ctx,
+    };
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let model = frona_harness::inference::Model::from_adapter(
+        "mock",
+        "gate",
+        Gate {
+            entered: entered.clone(),
+            release: release.clone(),
+            calls: Default::default(),
+        },
+    )
+    .unwrap();
+    let session = frona_harness::harness::Harness::new(model)
+        .session()
+        .open(ChatSessionStore::open(reader()).await.unwrap())
+        .await
+        .unwrap();
+    let a = session.send("A").await.unwrap();
+    entered.notified().await;
+    let b = session.steer("B").await.unwrap();
+    let c = session.steer("C").await.unwrap();
+    release.notify_one();
+    assert_eq!(
+        a.wait_until_finished().await.unwrap(),
+        TurnState::Redirected {
+            to: b.id().to_owned()
+        }
+    );
+    assert_eq!(
+        b.wait_until_finished().await.unwrap(),
+        TurnState::Redirected {
+            to: c.id().to_owned()
+        }
+    );
+    assert!(matches!(
+        c.wait_until_finished().await.unwrap(),
+        TurnState::Completed { .. }
+    ));
+    let loaded = reader().load().await.unwrap();
+    assert_eq!(loaded.turns.len(), 3);
+    assert!(loaded.turns[1].assistant_message_id.is_none());
+    assert_eq!(loaded.response_owners.last().unwrap(), c.id());
+    for (i, text) in ["A", "B", "C"].into_iter().enumerate() {
+        let row = app
+            .messages()
+            .find_by_id(&loaded.turns[i].user_message_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.content, text);
+    }
+}
+
+#[tokio::test]
+async fn sdk_history_rolls_back_an_event_if_its_projection_row_is_missing() {
+    use frona::chat::{conversation::ChatHistoryReader, service::session_store::ChatSessionStore};
+    use frona_harness::{
+        harness::hooks::*,
+        persistence::SessionHistoryReader,
+        session::{DeliveryMode, SavedTurn, TurnState},
+    };
+    let app = App::new().await;
+    let builder = app.builder();
+    let ctx = ConversationContext {
+        user_id: app.user.id.clone(),
+        agent_id: app.chat.agent_id.clone(),
+        model_config: helpers::test_model_group().main,
+    };
+    let reader = || ChatHistoryReader {
+        service: &app.chat_service,
+        chat_id: &app.chat.id,
+        through_message: None,
+        builder: builder.as_ref(),
+        context: &ctx,
+    };
+    let mut store = ChatSessionStore::open(reader()).await.unwrap();
+    let session = store.load().await.unwrap().conversation_id;
+    let input = vec![UserContent::text("hello")];
+    let t = SavedTurn {
+        id: "turn".into(),
+        request_id: "request".into(),
+        user_message_id: "input".into(),
+        input: input.clone(),
+        metadata: None,
+        delivery: DeliveryMode::Queue,
+        expected_turn: None,
+        transcript_position: None,
+        assistant_message_id: None,
+        context: None,
+        state: TurnState::Queued,
+    };
+    // A late legacy write invalidates the archive even when no tool remains active.
+    let old = row(
+        "late-legacy-answer",
+        0,
+        MessageRole::User,
+        "arrived after open",
+    );
+    app.messages().create(&old).await.unwrap();
+    let first = Event {
+        id: EventId {
+            session,
+            sequence: 0,
+        },
+        turn: Some("turn".into()),
+        data: InputEvent::Accepted(Box::new(t.clone())),
+    };
+    assert!(store.on_input(&first).await.is_err());
+    let mut store = ChatSessionStore::open(reader()).await.unwrap();
+    assert_eq!(store.load().await.unwrap().archive.rows[0].0, old.id);
+    store
+        .on_input(&Event {
+            id: EventId {
+                session,
+                sequence: 0,
+            },
+            turn: Some("turn".into()),
+            data: InputEvent::Accepted(Box::new(t)),
+        })
+        .await
+        .unwrap();
+    // Opening and recording the authored message leave delivery as the next valid transition.
+    store
+        .on_open(&Event {
+            id: EventId {
+                session,
+                sequence: 1,
+            },
+            turn: Some("turn".into()),
+            data: Opened {
+                initial: None,
+                instructions: String::new(),
+                mode: frona_harness::persistence::HistoryMode::Text,
+            },
+        })
+        .await
+        .unwrap();
+    store
+        .on_message(&Event {
+            id: EventId {
+                session,
+                sequence: 2,
+            },
+            turn: Some("turn".into()),
+            data: UserMessage {
+                position: 0,
+                content: input,
+            },
+        })
+        .await
+        .unwrap();
+    app.db
+        .query("DELETE message:input")
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let event = Event {
+        id: EventId {
+            session,
+            sequence: 3,
+        },
+        turn: Some("turn".into()),
+        data: InputEvent::Delivered {
+            message_id: "input".into(),
+            position: 0,
+        },
+    };
+    let mut probe = store.load().await.unwrap();
+    probe.apply(&HarnessEvent::Input(event.clone())).unwrap();
+    assert!(store.on_input(&event).await.is_err());
+    assert_eq!(reader().load().await.unwrap().next_event_sequence, 3);
 }

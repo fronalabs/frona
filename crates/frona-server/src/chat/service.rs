@@ -1,5 +1,6 @@
 pub(super) mod context;
 pub mod history;
+pub mod session_store;
 use crate::agent::config::parse_frontmatter;
 use crate::agent::context::AgentContextScope;
 use crate::agent::prompt::AgentPromptBuilder;
@@ -228,6 +229,23 @@ impl ChatService {
         let chat = self.chat_repo.create(&chat).await?;
         self.broadcast_chat_entity(&chat, crate::chat::broadcast::EntityAction::Created);
         Ok(chat)
+    }
+
+    pub(crate) async fn session_message_response(
+        &self,
+        user: &str,
+        id: &str,
+    ) -> Result<MessageResponse, AppError> {
+        let mut message: MessageResponse = self.get_message(user, id).await?.into();
+        message.tool_calls = self
+            .get_tool_calls_by_message(id)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        crate::credential::presign::presign_response_by_user_id(&self.presign, &mut message, user)
+            .await;
+        Ok(message)
     }
 
     pub async fn get_message(&self, user_id: &str, message_id: &str) -> Result<Message, AppError> {
@@ -833,6 +851,33 @@ impl ChatService {
             .collect();
 
         Ok(PaginatedMessagesResponse { messages, has_more })
+    }
+
+    /// Migration cannot infer the observing call or external effect from a legacy
+    /// transcript. Check the whole chat, including work outside a requested prefix.
+    pub(crate) async fn ensure_legacy_session_idle(&self, chat_id: &str) -> Result<(), AppError> {
+        let mut result = self.message_repo.db().query("
+            SELECT VALUE meta::id(id) FROM message WHERE chat_id=$chat AND status IN [$executing,$paused] LIMIT 1;
+            SELECT VALUE meta::id(id) FROM tool_call WHERE chat_id=$chat AND hitl.status=$pending LIMIT 1;
+            SELECT VALUE meta::id(id) FROM chat_follow_up WHERE chat_id=$chat AND delivered=false LIMIT 1;
+        ").bind(("chat",chat_id.to_owned())).bind(("executing",MessageStatus::Executing))
+            .bind(("paused",MessageStatus::Paused)).bind(("pending",ToolStatus::Pending)).await.map_err(db_err)?;
+        for (i, kind) in [
+            "unfinished message",
+            "pending approval",
+            "undelivered follow-up",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let rows: Vec<String> = result.take(i).map_err(db_err)?;
+            if let Some(id) = rows.first() {
+                return Err(AppError::Conflict(format!(
+                    "Legacy chat has {kind} {id} awaiting its original worker"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn follow_up_receipt(

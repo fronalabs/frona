@@ -21,7 +21,10 @@ pub use output::{
 pub use prompts::IngestPrompts;
 
 use crate::{Error, Phase};
-use frona_harness::{Harness, Run, Text};
+use frona_harness::{
+    harness::Harness,
+    turn::{Text, TurnBuilder},
+};
 
 /// Reusable extraction phase. Every invocation starts an independent dialogue.
 pub struct Ingest<'a> {
@@ -56,7 +59,7 @@ impl<'a> Ingest<'a> {
     ) -> Result<IngestBatch, Error>
     where
         'a: 'run,
-        F: FnOnce(Run<'run, Text>) -> Run<'run, Text> + Send,
+        F: FnOnce(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send,
     {
         run::IngestRun {
             input: std::sync::Arc::new(input),

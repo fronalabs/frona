@@ -47,9 +47,9 @@ impl<'a> Instance<'a> {
 }
 
 #[derive(Clone)]
-struct SharedInstance {
+pub(crate) struct SharedInstance {
     definition: ToolDefinition,
-    tool: std::sync::Arc<tokio::sync::Mutex<Box<dyn Tool>>>,
+    pub(crate) tool: std::sync::Arc<tokio::sync::Mutex<Box<dyn Tool>>>,
 }
 
 #[async_trait::async_trait]
@@ -62,8 +62,16 @@ impl Tool for SharedInstance {
         &mut self,
         args: serde_json::Value,
         ctx: &super::ToolContext<'_>,
-    ) -> super::ToolResult {
+    ) -> super::ToolResult<crate::tools::ToolOutcome> {
         self.tool.lock().await.call(args, ctx).await
+    }
+    async fn on_resume(
+        &mut self,
+        request: serde_json::Value,
+        answer: serde_json::Value,
+        ctx: &super::ToolContext<'_>,
+    ) -> super::ToolResult {
+        self.tool.lock().await.on_resume(request, answer, ctx).await
     }
 }
 
@@ -71,6 +79,11 @@ impl ToolRegistry<'static> {
     /// Share an owned registration with an invocation that can outlive this registry.
     /// Concurrent calls to one mutable tool retain its original serialized semantics.
     pub fn owned_instance(&mut self, name: &str) -> Option<Box<dyn Tool>> {
+        self.shared_instance(name)
+            .map(|instance| Box::new(instance) as Box<dyn Tool>)
+    }
+
+    pub(crate) fn shared_instance(&mut self, name: &str) -> Option<SharedInstance> {
         let (key, mut entry) = self.tools.remove_entry(name)?;
         let shared = match entry.tool {
             Instance::Local(tool) => SharedInstance {
@@ -81,7 +94,7 @@ impl ToolRegistry<'static> {
         };
         entry.tool = Instance::Shared(shared.clone());
         self.tools.insert(key, entry);
-        Some(Box::new(shared))
+        Some(shared)
     }
 }
 

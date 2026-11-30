@@ -20,9 +20,12 @@ pub struct PreparedAgentTools {
 }
 
 impl PreparedAgentTools {
-    pub fn portable<'a, F>(&'a self, output: F) -> Result<frona_harness::ToolRegistry<'a>, AppError>
+    pub fn portable<'a, F>(
+        &'a self,
+        output: F,
+    ) -> Result<frona_harness::tools::ToolRegistry<'a>, AppError>
     where
-        F: FnMut(ToolOutput) -> frona_harness::ToolResult + Clone + Send + 'a,
+        F: FnMut(ToolOutput) -> frona_harness::tools::ToolResult + Clone + Send + 'a,
     {
         self.registry.portable(&self.context, output)
     }

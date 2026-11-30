@@ -1,5 +1,5 @@
 use super::*;
-use frona_harness::{ManualError, inference::InferenceError};
+use frona_harness::{inference::InferenceError, turn::ManualError};
 use rig_core::completion::AssistantContent;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -84,7 +84,7 @@ fn inspection(fixture: &Fixture) -> Arc<AdjudicationInspection> {
 }
 fn harness(
     submissions: Vec<Result<AdjudicationResult, InferenceError>>,
-) -> frona_harness::Harness<'static> {
+) -> frona_harness::harness::Harness<'static> {
     crate::test_support::harness(submissions.into_iter().map(|submission| {
         submission.map(|value| {
             crate::test_support::tool_output("submit", serde_json::to_value(value).unwrap())

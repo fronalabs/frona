@@ -1,119 +1,42 @@
 //! Replay applies only protocol transitions. No runtime/client/callback is accepted.
 use super::{Conversation, PendingAction};
 use crate::{
-    ActionKind, ActionPosition, ActionResolution, ActionStatus, ConversationError,
-    ConversationStatus, HistoryCheckpoint, HistoryCompletion, HistoryDecodeError,
-    HistoryDecodeErrorKind, HistoryEvent, HistoryRecord, HistoryView, HistoryViewEntry,
-    history::History,
+    conversation::{
+        ActionKind, ActionResolution, ActionStatus, ConversationError, ConversationStatus,
+        HistoryView, HistoryViewEntry,
+    },
+    harness::report::ActionPosition,
+    persistence::{HistoryCompletion, HistoryEvent, HistoryRecord, record::RecordLog},
 };
 use rig_core::completion::{Message, message::UserContent};
 
-/// Pure reconstructed evidence. Completion is historical protocol evidence and
-/// never an accepted application value. No report, budget, or writer is restored.
-#[derive(Debug)]
-pub struct HistoryReplay {
-    pub conversation: Conversation,
-    /// Latest opaque checkpoint and its own sequence number. No compatibility fallback.
-    pub checkpoint: Option<(u64, HistoryCheckpoint)>,
-    pub checkpoint_stale: bool,
-}
-
-/// Deterministically reconstruct a complete typed prefix. Stopped diagnostics can
-/// be followed by explicit transitions; finished histories allow checkpoints only.
-/// Pending submissions always require fresh typed validation before live acceptance.
-pub async fn replay_history(
-    records: &[HistoryRecord],
-) -> Result<HistoryReplay, HistoryDecodeError> {
-    let state_error = |seq, message: String| {
-        HistoryDecodeError::new(HistoryDecodeErrorKind::InvalidState, seq, message)
-    };
-    let Some(first) = records.first() else {
-        return Err(HistoryDecodeError::new(
-            HistoryDecodeErrorKind::MissingOpened,
-            0,
-            "no complete Opened record",
-        ));
-    };
-    let mut conversation = Conversation::empty_with_id(first.conversation);
-    for (index, record) in records.iter().enumerate() {
-        let seq = u64::try_from(index).map_err(|e| state_error(u64::MAX, e.to_string()))?;
-        if record.version != 2 {
-            return Err(HistoryDecodeError::new(
-                HistoryDecodeErrorKind::UnsupportedVersion,
-                seq,
-                "unsupported version",
-            ));
+impl Conversation {
+    pub(crate) fn restore_opening(
+        &mut self,
+        record: &HistoryRecord,
+        initial: Option<&[UserContent]>,
+        instructions: &str,
+        mode: &crate::persistence::HistoryMode,
+    ) {
+        if let Some(content) = initial {
+            self.messages.push(Message::User {
+                content: content.to_vec(),
+            });
         }
-        if record.seq != seq || record.conversation != first.conversation {
-            return Err(state_error(seq, "sequence or conversation mismatch".into()));
-        }
-        if index == 0 {
-            let HistoryEvent::Opened {
-                initial,
-                instructions,
-                mode,
-            } = &record.event
-            else {
-                return Err(HistoryDecodeError::new(
-                    HistoryDecodeErrorKind::MissingOpened,
-                    seq,
-                    "first record must be Opened",
-                ));
-            };
-            if initial.as_ref().is_some_and(|content| {
-                content
-                    .iter()
-                    .any(|c| matches!(c, UserContent::ToolResult(_)))
-            }) {
-                return Err(state_error(
-                    seq,
-                    "initial input contains unpaired results".into(),
-                ));
-            }
-            if let Some(content) = initial {
-                conversation.messages.push(Message::User {
-                    content: content.clone(),
-                });
-            }
-            conversation.instructions = instructions.clone();
-            conversation.mode = mode.clone();
-            conversation.history = History::from_records(vec![record.clone()]);
-            continue;
-        }
-        if let HistoryEvent::Checkpoint { checkpoint: saved } = &record.event {
-            if saved.through_seq != seq - 1 {
-                return Err(state_error(
-                    seq,
-                    "checkpoint must refer to exactly the preceding prefix".into(),
-                ));
-            }
-            continue;
-        }
-        if conversation.status == ConversationStatus::Finished {
-            return Err(state_error(
-                seq,
-                "only checkpoints may follow completion".into(),
-            ));
-        }
-        // Stopped is a diagnostic boundary, not acceptance or permanent sealing.
-        conversation.status = ConversationStatus::Active;
-        let applied = apply(&mut conversation, &record.event).await;
-        applied.map_err(|e| state_error(seq, e))?;
+        self.instructions = instructions.to_owned();
+        self.mode = mode.clone();
+        self.restore_records(vec![record.clone()]);
     }
-    // Keep exact source evidence, including completion kind, raw outputs, and
-    // checkpoints. Shared memory transitions above cannot invoke external code.
-    conversation.history = History::from_records(records.to_vec());
-    let checkpoint = conversation.checkpoint();
-    let checkpoint_stale = checkpoint.is_some_and(|saved| saved.stale);
-    let checkpoint = checkpoint.map(|saved| (saved.seq, saved.checkpoint.clone()));
-    Ok(HistoryReplay {
-        conversation,
-        checkpoint,
-        checkpoint_stale,
-    })
+
+    pub(crate) fn restore_records(&mut self, records: Vec<HistoryRecord>) {
+        self.history = RecordLog::from_records(records);
+    }
 }
 
-async fn apply(conversation: &mut Conversation, event: &HistoryEvent) -> Result<(), String> {
+pub(crate) async fn apply_record(
+    conversation: &mut Conversation,
+    event: &HistoryEvent,
+) -> Result<(), String> {
     let protocol = |e: ConversationError| e.to_string();
     let handle = |position: &ActionPosition| PendingAction {
         conversation: position.conversation,
@@ -122,6 +45,15 @@ async fn apply(conversation: &mut Conversation, event: &HistoryEvent) -> Result<
     };
     match event {
         HistoryEvent::Opened { .. } => return Err("duplicate Opened".into()),
+        HistoryEvent::HostReply(reply) => {
+            if reply.position != conversation.messages.len() {
+                return Err("invalid host reply position".into());
+            }
+            conversation
+                .push_host_reply(reply.clone())
+                .await
+                .map_err(protocol)?;
+        }
         HistoryEvent::User { message, content } => {
             if *message != conversation.messages.len() {
                 return Err("invalid user position".into());

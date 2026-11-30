@@ -774,7 +774,9 @@ async fn compaction_prepends_summary_and_live_context_and_preserves_retained_mes
             .compact_chat(
                 "test-chat",
                 context,
-                frona_harness::ExecutionControl::new(&frona_harness::DefaultBudget::default()),
+                frona_harness::harness::execution::ExecutionControl::new(
+                    &frona_harness::harness::budget::DefaultBudget::default()
+                ),
             )
             .await
             .is_err()
@@ -802,7 +804,9 @@ async fn compaction_prepends_summary_and_live_context_and_preserves_retained_mes
         .compact_chat(
             "test-chat",
             context,
-            frona_harness::ExecutionControl::new(&frona_harness::DefaultBudget::default()),
+            frona_harness::harness::execution::ExecutionControl::new(
+                &frona_harness::harness::budget::DefaultBudget::default(),
+            ),
         )
         .await
         .unwrap();
@@ -914,7 +918,9 @@ async fn compaction_prepends_summary_and_live_context_and_preserves_retained_mes
                 model_history: &history,
                 tools: &[],
             },
-            frona_harness::ExecutionControl::new(&frona_harness::DefaultBudget::default()),
+            frona_harness::harness::execution::ExecutionControl::new(
+                &frona_harness::harness::budget::DefaultBudget::default(),
+            ),
         )
         .await
         .unwrap();

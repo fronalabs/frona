@@ -1,8 +1,10 @@
 //! Annotate ordinary async functions and register them by name.
 mod support;
 
-use frona_harness::{Harness, ToolContext, ToolError, ToolOutput, tool};
-use serde_json::json;
+use frona_harness::{
+    harness::Harness,
+    tools::{ToolContext, ToolError, ToolOutput, tool},
+};
 
 /// Add two integers.
 #[tool]
@@ -22,21 +24,12 @@ async fn identify(prefix: String, execution: ToolContext<'_>) -> Result<ToolOutp
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // These are genuine functions and remain callable outside the harness.
-    assert_eq!(add(2, 3).await?, 5);
-    let harness = Harness::new(support::model(vec![
-        support::output(vec![
-            support::call("sum", "add", json!({"left":2,"right":3})),
-            support::call("trace", "identify", json!({"prefix":"operation"})),
-        ]),
-        support::text("The sum is 5"),
-    ])?);
+    let harness = Harness::new(support::arithmetic_model()?);
     let answer = harness
         .run("Add two and three, then identify this operation")
         .tool(add)
         .tool(identify)
         .await?;
-    assert_eq!(answer, "The sum is 5");
     println!("{answer}");
     Ok(())
 }

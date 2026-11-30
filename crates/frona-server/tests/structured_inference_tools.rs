@@ -1,6 +1,10 @@
 //! The prepared provider group uses the shared SDK tool loop and typed submission.
 mod helpers;
-use frona_harness::{Harness, Model, ToolOutput, inference::ModelGroup, tool};
+use frona_harness::{
+    harness::Harness,
+    inference::{Model, ModelGroup},
+    tools::{ToolOutput, tool},
+};
 use helpers::{MockModelProvider, MockResponse, test_model_group, test_providers};
 use serde_json::json;
 use std::sync::Arc;

@@ -1,7 +1,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::Error;
-use frona_harness::{ActionKind, ActionPosition, ExecutionReport};
+use frona_harness::{
+    conversation::ActionKind,
+    harness::report::{ActionPosition, ExecutionReport},
+};
 use frona_text::GroundingText;
 
 use crate::ingest::submission::{Batch, CandidateAttribute, NewMemory, SourceCitation};

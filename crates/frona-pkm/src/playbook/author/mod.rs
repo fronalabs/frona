@@ -16,7 +16,13 @@ use crate::{
         },
     },
 };
-use frona_harness::{Decision, FailureKind, Harness, Run, RunOutcome, Text};
+use frona_harness::{
+    harness::{
+        Harness,
+        report::{FailureKind, RunOutcome},
+    },
+    turn::{Decision, Text, TurnBuilder},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -106,7 +112,7 @@ impl<'a> PlaybookAuthor<'a> {
     ) -> Result<PlaybookAuthorOutput, Error>
     where
         'a: 'run,
-        F: FnOnce(Run<'run, Text>) -> Run<'run, Text> + Send,
+        F: FnOnce(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send,
     {
         input.knowledge.redirects.extend(input.redirects.clone());
         let page = &input.page;

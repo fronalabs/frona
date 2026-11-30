@@ -1,6 +1,6 @@
-#[path = "../../frona-harness/tests/helpers/rig.rs"]
+#[path = "../../frona-harness/tests/sdk/support/rig.rs"]
 mod rig;
-#[path = "../../frona-harness/tests/helpers/execution.rs"]
+#[path = "../../frona-harness/tests/sdk/support/execution.rs"]
 mod support;
 use support::*;
 
@@ -10,7 +10,11 @@ use frona::{
     inference::streaming::{ModelGroupStreaming, StreamResult},
 };
 use frona_harness::{
-    BudgetRefusal, CallOutcome, ExecutionControl, ExecutionStop, ReportHandle,
+    harness::{
+        budget::BudgetRefusal,
+        execution::{ExecutionControl, ExecutionStop},
+        report::{CallOutcome, ReportHandle},
+    },
     inference::{
         InferenceError,
         observation::{AttemptOutcome, Observations},

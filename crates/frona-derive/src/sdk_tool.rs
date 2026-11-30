@@ -208,10 +208,10 @@ pub fn expand(attributes: TokenStream, input: TokenStream) -> syn::Result<TokenS
     }
     signature.asyncness = None;
     signature.output =
-        parse_quote!(-> #runtime::__private::AnnotatedFuture<#lifetime, #output, #metadata>);
+        parse_quote!(-> #runtime::tools::__private::AnnotatedFuture<#lifetime, #output, #metadata>);
     let body = &function.block;
     *function.block = parse_quote!({
-        #runtime::__private::AnnotatedFuture::new(async move #body)
+        #runtime::tools::__private::AnnotatedFuture::new(async move #body)
     });
     let context_binding = if context {
         quote!(let context = _context.clone();)
@@ -219,11 +219,11 @@ pub fn expand(attributes: TokenStream, input: TokenStream) -> syn::Result<TokenS
         quote!()
     };
     let serde_path = LitStr::new(
-        &quote!(#runtime::__private::serde).to_string(),
+        &quote!(#runtime::tools::__private::serde).to_string(),
         identifier.span(),
     );
     let schema_path = LitStr::new(
-        &quote!(#runtime::__private::schemars).to_string(),
+        &quote!(#runtime::tools::__private::schemars).to_string(),
         identifier.span(),
     );
     Ok(quote! {
@@ -231,7 +231,7 @@ pub fn expand(attributes: TokenStream, input: TokenStream) -> syn::Result<TokenS
         #(#configuration)*
         #[doc(hidden)]
         #[allow(non_camel_case_types)]
-        #[derive(#runtime::__private::serde::Deserialize, #runtime::__private::schemars::JsonSchema)]
+        #[derive(#runtime::tools::__private::serde::Deserialize, #runtime::tools::__private::schemars::JsonSchema)]
         #[serde(crate = #serde_path)]
         #[schemars(crate = #schema_path)]
         #visibility struct #arguments_type { #(#fields,)* }
@@ -240,9 +240,9 @@ pub fn expand(attributes: TokenStream, input: TokenStream) -> syn::Result<TokenS
         #[allow(non_camel_case_types)]
         #visibility struct #metadata;
         #(#configuration)*
-        impl<#callable_type> #runtime::__private::AnnotatedTool<#callable_type> for #metadata
+        impl<#callable_type> #runtime::tools::__private::AnnotatedTool<#callable_type> for #metadata
         where
-            #callable_type: #bound ::std::ops::FnMut(#(#types),*) -> #runtime::__private::AnnotatedFuture<#lifetime, #output, #metadata> + ::std::marker::Send,
+            #callable_type: #bound ::std::ops::FnMut(#(#types),*) -> #runtime::tools::__private::AnnotatedFuture<#lifetime, #output, #metadata> + ::std::marker::Send,
         {
             type Arguments = #arguments_type;
             const NAME: &'static str = #name;
@@ -250,12 +250,12 @@ pub fn expand(attributes: TokenStream, input: TokenStream) -> syn::Result<TokenS
             fn invoke<'call>(
                 function: &'call mut #callable_type,
                 _arguments: #arguments_type,
-                _context: &#runtime::ToolContext<'call>,
-            ) -> #runtime::ToolFuture<'call, #runtime::ToolOutput> {
+                _context: &#runtime::tools::ToolContext<'call>,
+            ) -> #runtime::tools::ToolFuture<'call, #runtime::tools::ToolOutcome> {
                 #context_binding
                 ::std::boxed::Box::pin(async move {
-                    let output = function(#(#invocation),*).await.map_err(#runtime::ToolError::failed)?;
-                    #runtime::IntoToolOutput::into_tool_output(output)
+                    let output = function(#(#invocation),*).await.map_err(#runtime::tools::ToolError::failed)?;
+                    #runtime::tools::IntoToolOutcome::into_tool_outcome(output)
                 })
             }
         }

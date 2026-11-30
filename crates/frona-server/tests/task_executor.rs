@@ -577,7 +577,7 @@ async fn task_service_mark_completed_emits_broadcast() {
 
     let (state, _tmp) = test_app_state().await;
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
     state.broadcast_service.register_session("user-1", tx).await;
 
     let mut task = make_task(TaskKind::Direct {

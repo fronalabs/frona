@@ -267,7 +267,7 @@ async fn task_execution_emits_expected_sse_events() {
     seed_agent(&state.db).await;
     seed_user(&state.db).await;
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(256);
     state.broadcast_service.register_session("user-1", tx).await;
 
     let task = make_task();
@@ -448,7 +448,7 @@ async fn delegation_delivers_task_result_to_parent_chat() {
         .await
         .unwrap();
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(256);
     state.broadcast_service.register_session("user-1", tx).await;
 
     let now = Utc::now();
@@ -847,6 +847,7 @@ async fn paused_question(
         success: false,
         duration_ms: 0,
         hitl: Some(Hitl {
+            request_id: None,
             prompt: "Continue?".into(),
             url: format!("/chats/{chat_id}"),
             request: HitlRequest::Question {

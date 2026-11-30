@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use base64::Engine;
-use frona_harness::{Tool, ToolContext, ToolError, ToolResult};
+use frona_harness::tools::{Tool, ToolContext, ToolError, ToolResult};
 use rig_core::completion::message::{DocumentSourceKind, Image, ImageMediaType, MimeType};
 use rig_core::completion::request::ToolDefinition;
 use serde_json::Value;
@@ -76,13 +76,17 @@ where
         &self.definition
     }
 
-    async fn call(&mut self, arguments: Value, context: &ToolContext<'_>) -> ToolResult {
+    async fn call(
+        &mut self,
+        arguments: Value,
+        context: &ToolContext<'_>,
+    ) -> ToolResult<frona_harness::tools::ToolOutcome> {
         let output = self
             .tool
             .execute_controlled(&self.definition.name, arguments, &self.context, context)
             .await
             .map_err(legacy_error)?;
-        (self.map_output)(output)
+        (self.map_output)(output).map(frona_harness::tools::ToolOutcome::Finished)
     }
 }
 
@@ -91,9 +95,11 @@ where
 /// pending external work and system-prompt changes); this pure conversion does
 /// not interpret them or authorize dropping them.
 pub fn content_result(output: &ToolOutput) -> ToolResult {
-    let mut content = vec![frona_harness::ToolContent::text(output.text_content())];
+    let mut content = vec![frona_harness::tools::ToolContent::text(
+        output.text_content(),
+    )];
     for image in output.images() {
-        content.push(frona_harness::ToolContent::Image(Image {
+        content.push(frona_harness::tools::ToolContent::Image(Image {
             data: DocumentSourceKind::Base64(
                 base64::engine::general_purpose::STANDARD.encode(&image.bytes),
             ),
@@ -102,7 +108,7 @@ pub fn content_result(output: &ToolOutput) -> ToolResult {
             native: None,
         }));
     }
-    let result = frona_harness::ToolOutput::content(content);
+    let result = frona_harness::tools::ToolOutput::content(content);
     if output.is_success() {
         Ok(result)
     } else {
@@ -146,7 +152,7 @@ pub fn legacy_error(error: AppError) -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use frona_harness::{ExecutionStop, inference::InferenceError};
+    use frona_harness::{harness::execution::ExecutionStop, inference::InferenceError};
 
     #[test]
     fn wrapped_cancellation_keeps_control_semantics_without_string_matching() {
@@ -164,7 +170,9 @@ mod tests {
             ToolError::Failed(_)
         ));
         for stop in [
-            ExecutionStop::BudgetExhausted(frona_harness::BudgetRefusal::Denied("nested".into())),
+            ExecutionStop::BudgetExhausted(frona_harness::harness::budget::BudgetRefusal::Denied(
+                "nested".into(),
+            )),
             ExecutionStop::Storage("required history failed".into()),
         ] {
             let error = InferenceError::AllFallbacksFailed(vec![InferenceError::ModelFailed {
@@ -224,7 +232,7 @@ impl ToolEffects {
                 .as_ref()
                 .is_some_and(|h| h.status == ToolStatus::Pending)
     }
-    pub fn read(output: &frona_harness::ToolOutput) -> Result<Option<Self>, AppError> {
+    pub fn read(output: &frona_harness::tools::ToolOutput) -> Result<Option<Self>, AppError> {
         output
             .metadata
             .get("frona_effects")

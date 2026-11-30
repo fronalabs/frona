@@ -141,8 +141,8 @@ async fn inference_and_granted_commands_share_a_provider_without_implicit_secret
         catalog_provider: String::new(),
         provider_handle: handle.clone().into(),
         model_id: "fixture".into(),
-        provider: frona_harness::config::ProviderModel::OpenAI {
-            api: Some(frona_harness::config::OpenAiApi::ChatCompletions),
+        provider: frona_harness::inference::config::ProviderModel::OpenAI {
+            api: Some(frona_harness::inference::config::OpenAiApi::ChatCompletions),
             params: Default::default(),
         },
         request_settings: Default::default(),
@@ -178,7 +178,7 @@ async fn inference_and_granted_commands_share_a_provider_without_implicit_secret
     let group = service
         .compile(
             model,
-            frona_harness::config::RetryConfig {
+            frona_harness::inference::config::RetryConfig {
                 max_retries: 0,
                 ..Default::default()
             },
@@ -188,7 +188,7 @@ async fn inference_and_granted_commands_share_a_provider_without_implicit_secret
     let usage_context = crate::helpers::test_usage_ctx();
     assert!(
         group
-            .inference(frona_harness::inference::ModelRequest {
+            .inference(frona_harness::inference::GroupRequest {
                 input_token_estimate: None,
                 system_prompt: "fixture",
                 history: vec![],
@@ -225,7 +225,7 @@ async fn inference_and_granted_commands_share_a_provider_without_implicit_secret
             &runtime.provider(&handle).unwrap()
         ));
         let frona_harness::inference::ModelResponse { usage, .. } = group
-            .inference(frona_harness::inference::ModelRequest {
+            .inference(frona_harness::inference::GroupRequest {
                 input_token_estimate: None,
                 system_prompt: "fixture",
                 history: vec![],

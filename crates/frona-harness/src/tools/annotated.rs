@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 
 use super::typed::{TypedHandler, typed_tool};
 use super::{
-    Tool, ToolContext, ToolFuture, ToolOutput, ToolRegistrationError, ToolResult, TypedTool,
+    Tool, ToolContext, ToolFuture, ToolOutcome, ToolRegistrationError, ToolResult, TypedTool,
 };
 
 /// A tool implementation or an annotated function accepted by registration.
@@ -65,7 +65,7 @@ pub trait AnnotatedTool<F> {
         function: &'call mut F,
         arguments: Self::Arguments,
         context: &ToolContext<'call>,
-    ) -> ToolFuture<'call, ToolOutput>;
+    ) -> ToolFuture<'call, ToolOutcome>;
 }
 
 #[doc(hidden)]
@@ -78,7 +78,11 @@ pub struct AnnotatedHandler<F, M> {
 }
 
 impl<F: Send, M: AnnotatedTool<F>> TypedHandler<M::Arguments> for AnnotatedHandler<F, M> {
-    async fn call(&mut self, arguments: M::Arguments, context: &ToolContext<'_>) -> ToolResult {
+    async fn call(
+        &mut self,
+        arguments: M::Arguments,
+        context: &ToolContext<'_>,
+    ) -> ToolResult<crate::tools::ToolOutcome> {
         M::invoke(&mut self.function, arguments, context).await
     }
 }

@@ -13,10 +13,13 @@ use crate::{
 };
 use chrono::Utc;
 use frona_harness::{
-    BudgetLimits, BudgetOperation, BudgetPermit, BudgetRefusal, ExecutionStop, Handle,
-    config::{ProviderModel, RetryConfig},
+    harness::{
+        budget::{BudgetLimits, BudgetOperation, BudgetPermit, BudgetRefusal},
+        execution::ExecutionStop,
+    },
     inference::{
-        InferenceError, ModelConfig, Usage,
+        Handle, InferenceError, ModelConfig, Usage,
+        config::{ProviderModel, RetryConfig},
         provider::{ModelProvider, group::ModelGroup},
     },
 };
@@ -106,9 +109,9 @@ impl ModelProvider for Script {
                         gate.acquire().await.unwrap().forget();
                     }
                     let content = output.map_err(crate::rig_fixture::error)?;
-                    crate::rig_fixture::reply(frona_harness::ModelOutput::new(
+                    crate::rig_fixture::reply(frona_harness::inference::ModelOutput::new(
                         content,
-                        frona_harness::UsageReport::Reported(
+                        frona_harness::inference::UsageReport::Reported(
                             Usage::new()
                                 .input_tokens(Some(10))
                                 .output_tokens(Some(5))

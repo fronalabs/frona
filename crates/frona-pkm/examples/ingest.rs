@@ -1,5 +1,5 @@
 //! Extract a transcript without a Frona server or database. Requires OPENAI_API_KEY.
-use frona_harness::{Harness, Model};
+use frona_harness::{harness::Harness, inference::Model};
 use frona_pkm::{
     TranscriptEvidenceKind, TranscriptEvidenceSource,
     ingest::{Ingest, IngestInput},

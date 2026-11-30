@@ -236,10 +236,10 @@ pub async fn run_tool_loop_controlled(
             model_group.inference.max_concurrent_tool_calls,
         )),
         control: controls.managed_tools(cancellation),
-        max_wait: std::time::Duration::from_millis(model_group.inference.tool_max_wait_ms),
+        batch_grace: std::time::Duration::from_millis(model_group.inference.tool_batch_grace_ms),
         steer: controls.steering_token(),
     };
-    use frona_harness::{Conversation, ExecutionStop};
+    use frona_harness::{conversation::Conversation, harness::execution::ExecutionStop};
     let rig_tools = chat_tool_definitions(tool_registry, chat_service, ctx)?;
     let recording =
         crate::chat::service::history::MessageHistoryBinding::new(chat_service, ctx, message_id)
@@ -311,7 +311,7 @@ pub async fn run_tool_loop_controlled(
         let mut turn_text = String::new();
         let response = model_group
             .stream_inference(
-                frona_harness::inference::ModelRequest {
+                frona_harness::inference::GroupRequest {
                     input_token_estimate: input_token_estimate.take(),
                     system_prompt,
                     history,
@@ -339,7 +339,7 @@ pub async fn run_tool_loop_controlled(
                 .await;
             }
             Err(error) => match crate::tool::sdk_adapter::legacy_error(error) {
-                frona_harness::ToolError::Stop(stop) => {
+                frona_harness::tools::ToolError::Stop(stop) => {
                     return stopped(
                         &mut conversation,
                         stop,
@@ -349,13 +349,13 @@ pub async fn run_tool_loop_controlled(
                     )
                     .await;
                 }
-                frona_harness::ToolError::Failed(error) => {
+                frona_harness::tools::ToolError::Failed(error) => {
                     conversation.stop().await.map_err(conversation_error)?;
                     return Err(*error
                         .downcast::<AppError>()
                         .unwrap_or_else(|error| Box::new(AppError::Internal(error.to_string()))));
                 }
-                frona_harness::ToolError::Feedback(_) => {
+                frona_harness::tools::ToolError::Feedback(_) => {
                     unreachable!("legacy errors are not rich feedback")
                 }
             },
@@ -417,7 +417,7 @@ pub async fn run_tool_loop_controlled(
                     &failure.attachments,
                 );
                 let stop = match failure.error {
-                    frona_harness::ToolDispatchError::Stop(stop) => stop,
+                    frona_harness::tools::ToolDispatchError::Stop(stop) => stop,
                     error => return Err(protocol_error(error)),
                 };
                 return stopped(
@@ -505,11 +505,13 @@ pub async fn run_tool_loop_controlled(
     .await
 }
 
-fn conversation_error(error: frona_harness::ConversationError) -> AppError {
+fn conversation_error(error: frona_harness::conversation::ConversationError) -> AppError {
     match error {
-        frona_harness::ConversationError::Storage(failure) => {
+        frona_harness::conversation::ConversationError::Storage(failure) => {
             AppError::Inference(Box::new(frona_harness::inference::InferenceError::Stop(
-                frona_harness::ExecutionStop::Storage(Box::new((*failure).clone())),
+                frona_harness::harness::execution::ExecutionStop::Storage(Box::new(
+                    (*failure).clone(),
+                )),
             )))
         }
         error => protocol_error(error),
@@ -521,15 +523,19 @@ fn protocol_error(error: impl std::fmt::Display) -> AppError {
 }
 
 async fn stop_host_wait(
-    conversation: &mut frona_harness::Conversation,
+    conversation: &mut frona_harness::conversation::Conversation,
     message: &str,
 ) -> Result<(), AppError> {
     match conversation
-        .stop_execution(frona_harness::ExecutionStop::Stopped(message.into()))
+        .stop_execution(frona_harness::harness::execution::ExecutionStop::Stopped(
+            message.into(),
+        ))
         .await
     {
-        frona_harness::ToolDispatchError::Stop(frona_harness::ExecutionStop::Stopped(_)) => Ok(()),
-        frona_harness::ToolDispatchError::Stop(stop) => Err(AppError::Inference(Box::new(
+        frona_harness::tools::ToolDispatchError::Stop(
+            frona_harness::harness::execution::ExecutionStop::Stopped(_),
+        ) => Ok(()),
+        frona_harness::tools::ToolDispatchError::Stop(stop) => Err(AppError::Inference(Box::new(
             frona_harness::inference::InferenceError::Stop(stop),
         ))),
         error => Err(protocol_error(error)),
@@ -537,7 +543,7 @@ async fn stop_host_wait(
 }
 
 async fn shutdown(
-    conversation: &mut frona_harness::Conversation,
+    conversation: &mut frona_harness::conversation::Conversation,
     text: String,
     attachments: Vec<crate::storage::Attachment>,
     reasoning: Option<Reasoning>,
@@ -551,17 +557,20 @@ async fn shutdown(
 }
 
 async fn stopped(
-    conversation: &mut frona_harness::Conversation,
-    reason: frona_harness::ExecutionStop,
+    conversation: &mut frona_harness::conversation::Conversation,
+    reason: frona_harness::harness::execution::ExecutionStop,
     text: String,
     attachments: Vec<crate::storage::Attachment>,
     reasoning: Option<Reasoning>,
 ) -> Result<ToolLoopOutcome, AppError> {
     let reason = match conversation.stop_execution(reason).await {
-        frona_harness::ToolDispatchError::Stop(reason) => reason,
+        frona_harness::tools::ToolDispatchError::Stop(reason) => reason,
         error => return Err(protocol_error(error)),
     };
-    if matches!(reason, frona_harness::ExecutionStop::Cancelled(_)) {
+    if matches!(
+        reason,
+        frona_harness::harness::execution::ExecutionStop::Cancelled(_)
+    ) {
         // Existing UI cancellation projection; the shared state and report remain incomplete.
         Ok(ToolLoopOutcome::Cancelled(text))
     } else {

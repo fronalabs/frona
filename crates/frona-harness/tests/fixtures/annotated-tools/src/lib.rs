@@ -8,13 +8,13 @@ pub mod application {
 
     #[sdk::tools::tool]
     #[cfg_attr(all(), inline)]
-    pub async fn echo(value: F) -> Result<F, sdk::ToolError> {
+    pub async fn echo(value: F) -> Result<F, sdk::tools::ToolError> {
         Ok(value)
     }
 
     #[sdk::tools::tool]
     #[cfg_attr(all(), cfg_attr(all(), cfg(any()), inline))]
-    pub async fn disabled(value: Missing) -> Result<Missing, sdk::ToolError> {
+    pub async fn disabled(value: Missing) -> Result<Missing, sdk::tools::ToolError> {
         Ok(value)
     }
 
@@ -22,9 +22,9 @@ pub mod application {
     #[sdk::tools::tool]
     pub async fn add(
         left: i64,
-        execution: sdk::ToolContext<'_>,
+        execution: sdk::tools::ToolContext<'_>,
         right: i64,
-    ) -> Result<i64, sdk::ToolError> {
+    ) -> Result<i64, sdk::tools::ToolError> {
         let _ = execution.call_id;
         Ok(left + right)
     }
@@ -36,14 +36,17 @@ mod tests {
 
     #[tokio::test]
     async fn renamed_macro_and_derived_arguments_need_only_the_harness_dependency() {
-        assert_eq!(add(2, sdk::ToolContext::default(), 3).await.unwrap(), 5);
-        let mut hygiene = sdk::ToolRegistry::default();
+        assert_eq!(
+            add(2, sdk::tools::ToolContext::default(), 3).await.unwrap(),
+            5
+        );
+        let mut hygiene = sdk::tools::ToolRegistry::default();
         hygiene.register(super::application::echo).unwrap();
         assert_eq!(
             super::application::echo("same type".into()).await.unwrap(),
             "same type"
         );
-        let mut tools = sdk::ToolRegistry::default();
+        let mut tools = sdk::tools::ToolRegistry::default();
         tools.register(add).unwrap();
         let schema = &tools.definitions().next().unwrap().parameters;
         assert_eq!(schema["properties"].as_object().unwrap().len(), 2);
@@ -52,10 +55,10 @@ mod tests {
             .unwrap()
             .call(
                 "{\"left\":2,\"right\":3}".parse().unwrap(),
-                &sdk::ToolContext::default(),
+                &sdk::tools::ToolContext::default(),
             )
             .await
             .unwrap();
-        assert_eq!(output.content.len(), 1);
+        assert_eq!(output.into_finished().unwrap().content.len(), 1);
     }
 }

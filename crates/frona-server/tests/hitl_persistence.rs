@@ -74,6 +74,7 @@ async fn tool_call_turn_reasoning_round_trips() {
 
 fn sample_hitl_question() -> Hitl {
     Hitl {
+        request_id: None,
         prompt: "Which region?".into(),
         url: "https://x.example/chats/c1".into(),
         request: HitlRequest::Question {
@@ -147,6 +148,7 @@ async fn vault_granted_response_round_trips() {
 
     let mut te = base_tool_call("request_credentials");
     te.hitl = Some(Hitl {
+        request_id: None,
         prompt: "Allow vault access?".into(),
         url: "https://x/chats/c1".into(),
         request: HitlRequest::Credential {

@@ -8,7 +8,7 @@ use crate::{
     agent::harness::ChatRunOptions,
     core::{error::AppError, execution::ExecutionKind, state::AppState},
 };
-use frona_harness::BudgetLimits;
+use frona_harness::harness::budget::BudgetLimits;
 use schemars::JsonSchema;
 use serde::Deserialize;
 

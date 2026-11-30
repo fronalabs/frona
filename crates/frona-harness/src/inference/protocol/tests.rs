@@ -1,14 +1,14 @@
 use crate::inference::{
+    Handle,
+    config::{AdapterId, InferenceConfig, ModelGroupConfig, ModelProviderConfig},
+};
+use crate::inference::{
     config::ModelRegistryConfig,
     protocol::parameters::{WireParameters, merge_json},
     provider::{
         InferenceCounter, ModelConfig, ModelProvider,
         platform::{ProviderPlatform, build_provider},
     },
-};
-use crate::{
-    Handle,
-    config::{AdapterId, InferenceConfig, ModelGroupConfig, ModelProviderConfig},
 };
 use rig_core::completion::{Message, ToolDefinition};
 use serde_json::{Value, json};
@@ -46,10 +46,10 @@ fn setup(brand: &str, endpoint: &str, settings: Value) -> (Arc<dyn ModelProvider
 async fn invoke(
     provider: Arc<dyn ModelProvider>,
     model: &ModelConfig,
-    request: crate::ModelRequest,
+    request: crate::inference::ModelRequest,
     tokens: Option<tokio::sync::mpsc::Sender<crate::inference::provider::StreamToken>>,
-) -> Result<crate::ModelOutput, crate::inference::InferenceError> {
-    use crate::ModelAdapter;
+) -> Result<crate::inference::ModelOutput, crate::inference::InferenceError> {
+    use crate::inference::ModelAdapter;
     crate::inference::provider::RigModelAdapter::new(provider, model.clone())
         .generate(request, tokens)
         .await
@@ -65,7 +65,7 @@ async fn capture(provider: Arc<dyn ModelProvider>, model: &ModelConfig, stream: 
         invoke(
             provider.clone(),
             model,
-            crate::ModelRequest {
+            crate::inference::ModelRequest {
                 system: ("system").into(),
                 messages: vec![Message::user("hello")],
                 tools: vec![],
@@ -80,7 +80,7 @@ async fn capture(provider: Arc<dyn ModelProvider>, model: &ModelConfig, stream: 
         invoke(
             provider.clone(),
             model,
-            crate::ModelRequest {
+            crate::inference::ModelRequest {
                 system: ("system").into(),
                 messages: vec![Message::user("hello")],
                 tools: vec![],
@@ -120,7 +120,7 @@ async fn openai_defaults_to_responses_with_reasoning_and_tools() {
             invoke(
                 provider.clone(),
                 &model,
-                crate::ModelRequest {
+                crate::inference::ModelRequest {
                     system: ("system").into(),
                     messages: history,
                     tools,
@@ -135,7 +135,7 @@ async fn openai_defaults_to_responses_with_reasoning_and_tools() {
             invoke(
                 provider.clone(),
                 &model,
-                crate::ModelRequest {
+                crate::inference::ModelRequest {
                     system: ("system").into(),
                     messages: history,
                     tools,
@@ -176,7 +176,7 @@ async fn request_overrides_reach_normal_streaming_and_structured_wire_bodies() {
     let normal = invoke(
         provider.clone(),
         &model,
-        crate::ModelRequest {
+        crate::inference::ModelRequest {
             system: ("system").into(),
             messages: vec![Message::user("title")],
             tools: vec![],
@@ -189,7 +189,7 @@ async fn request_overrides_reach_normal_streaming_and_structured_wire_bodies() {
     let structured = invoke(
         provider.clone(),
         &model,
-        crate::ModelRequest {
+        crate::inference::ModelRequest {
             system: ("system").into(),
             messages: vec![Message::user("title")],
             tools: vec![],
@@ -203,7 +203,7 @@ async fn request_overrides_reach_normal_streaming_and_structured_wire_bodies() {
     let streaming = invoke(
         provider.clone(),
         &model,
-        crate::ModelRequest {
+        crate::inference::ModelRequest {
             system: ("system").into(),
             messages: vec![Message::user("title")],
             tools: vec![],
@@ -224,7 +224,7 @@ async fn request_overrides_reach_normal_streaming_and_structured_wire_bodies() {
     let _ = invoke(
         provider.clone(),
         &model,
-        crate::ModelRequest {
+        crate::inference::ModelRequest {
             system: ("system").into(),
             messages: vec![Message::user("later")],
             tools: vec![],
@@ -478,7 +478,7 @@ async fn reserved_fields_and_structured_ancestors_reject_before_http() {
             let err = invoke(
                 provider.clone(),
                 &model,
-                crate::ModelRequest {
+                crate::inference::ModelRequest {
                     system: ("sys").into(),
                     messages: vec![Message::user("hi")],
                     tools: vec![],
@@ -508,7 +508,7 @@ async fn reserved_fields_and_structured_ancestors_reject_before_http() {
         let err = invoke(
             provider.clone(),
             &model,
-            crate::ModelRequest {
+            crate::inference::ModelRequest {
                 system: ("sys").into(),
                 messages: vec![Message::user("hi")],
                 tools: vec![],
@@ -626,7 +626,7 @@ async fn structured_and_tool_calls_keep_envelope_and_custom_body() {
     let result = invoke(
         provider.clone(),
         &model,
-        crate::ModelRequest {
+        crate::inference::ModelRequest {
             system: ("sys").into(),
             messages: vec![Message::user("hi")],
             tools: vec![],
@@ -648,7 +648,7 @@ async fn structured_and_tool_calls_keep_envelope_and_custom_body() {
     invoke(
         provider.clone(),
         &model,
-        crate::ModelRequest {
+        crate::inference::ModelRequest {
             system: ("sys").into(),
             messages: vec![Message::user("hi")],
             tools,
@@ -710,7 +710,7 @@ async fn fallback_requests_use_their_own_settings() {
         .unwrap();
     let group = groups.remove("test").unwrap();
     let result = group
-        .inference(crate::inference::ModelRequest {
+        .inference(crate::inference::GroupRequest {
             input_token_estimate: None,
             system_prompt: "sys",
             history: vec![Message::user("hi")],
@@ -852,7 +852,7 @@ fn derived_metadata_tracks_names_nesting_and_protocol_exceptions() {
 #[test]
 fn common_metadata_preserves_protocol_paths_and_excludes_local_config() {
     use super::parameters::{ParameterMetadata, WireDialect};
-    use crate::config::CommonModelFields;
+    use crate::inference::config::CommonModelFields;
 
     for (dialect, max_tokens, temperature) in [
         (
@@ -924,9 +924,14 @@ async fn external_rig_transport_rejects_final_wire_extras_before_sending() {
         .request_settings
         .extra_params
         .insert("custom_wire_field".into(), json!(true));
-    let error = invoke(provider, &model, crate::ModelRequest::new("hello"), None)
-        .await
-        .unwrap_err();
+    let error = invoke(
+        provider,
+        &model,
+        crate::inference::ModelRequest::new("hello"),
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("extra_params"));
     assert!(server.received_requests().await.unwrap().is_empty());
 }

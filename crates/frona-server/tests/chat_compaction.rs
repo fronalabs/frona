@@ -121,7 +121,9 @@ impl TestCompactor {
                     model_history: &model_history,
                     tools: &[],
                 },
-                frona_harness::ExecutionControl::new(&frona_harness::DefaultBudget::default()),
+                frona_harness::harness::execution::ExecutionControl::new(
+                    &frona_harness::harness::budget::DefaultBudget::default(),
+                ),
             )
             .await
     }
@@ -258,7 +260,7 @@ impl App {
         Self::with_provider(
             window,
             legacy_groups,
-            frona_harness::config::ProviderModel::Generic,
+            frona_harness::inference::config::ProviderModel::Generic,
         )
         .await
     }
@@ -266,7 +268,7 @@ impl App {
     async fn with_provider(
         window: usize,
         legacy_groups: bool,
-        provider: frona_harness::config::ProviderModel,
+        provider: frona_harness::inference::config::ProviderModel,
     ) -> Self {
         Self::with_provider_and_events(window, legacy_groups, provider, None).await
     }
@@ -274,7 +276,7 @@ impl App {
     async fn with_provider_and_events(
         window: usize,
         legacy_groups: bool,
-        provider: frona_harness::config::ProviderModel,
+        provider: frona_harness::inference::config::ProviderModel,
         events: Option<frona::chat::broadcast::BroadcastService>,
     ) -> Self {
         let db = Surreal::new::<Mem>(()).await.unwrap();
@@ -985,7 +987,7 @@ async fn manual_and_automatic_failures_never_report_success_or_lose_requests() {
             };
             if persistence_failure {
                 assert!(
-                    matches!(&error, AppError::Inference(error) if matches!(error.as_ref(), frona_harness::inference::InferenceError::Stop(frona_harness::ExecutionStop::Storage(_)))),
+                    matches!(&error, AppError::Inference(error) if matches!(error.as_ref(), frona_harness::inference::InferenceError::Stop(frona_harness::harness::execution::ExecutionStop::Storage(_)))),
                     "{error}"
                 );
             } else {
@@ -1144,7 +1146,7 @@ async fn persistence_update_failure_preserves_previous_summary_and_can_be_retrie
         .unwrap();
     let result = compactor.compact("u", "chat", "agent", "", 120, 0).await;
     assert!(
-        matches!(result, Err(AppError::Inference(error)) if matches!(error.as_ref(), frona_harness::inference::InferenceError::Stop(frona_harness::ExecutionStop::Storage(_))))
+        matches!(result, Err(AppError::Inference(error)) if matches!(error.as_ref(), frona_harness::inference::InferenceError::Stop(frona_harness::harness::execution::ExecutionStop::Storage(_))))
     );
     let after = summaries.find_by_chat_id("chat").await.unwrap().unwrap();
     assert_eq!(after.content, before.content);
@@ -2077,7 +2079,7 @@ async fn compaction_reuses_conversation_model_and_ignores_legacy_groups() {
             .await
             .unwrap();
             let previous_summary =
-                frona_harness::inference::compaction::summary_message("default response", None);
+                frona_harness::conversation::compaction::summary_message("default response", None);
             assert_eq!(later.rig_history[0], previous_summary);
             later.model_group.context_window = 18_000;
             app.manual(&mut later).await.unwrap();
@@ -2771,7 +2773,7 @@ async fn statistics_older_than_summary_use_estimated_trigger_and_split() {
 
 #[tokio::test]
 async fn cached_provider_totals_are_normalized_without_adding_cache_tokens_twice() {
-    use frona_harness::config::ProviderModel;
+    use frona_harness::inference::config::ProviderModel;
     for (provider, input, cached, writes, total, expected_compaction) in [
         (ProviderModel::Generic, 5995, 5995, 0, 6000, false),
         (
@@ -3244,7 +3246,7 @@ async fn persistent_request_preserves_native_ids_signatures_system_and_mixed_res
         builder: &builder,
         context: &context,
     };
-    let messages = frona_harness::HistoryReader::read_messages(&reader)
+    let messages = frona_harness::persistence::HistoryReader::read_messages(&reader)
         .await
         .unwrap();
     assert_eq!(messages, native);
@@ -3268,7 +3270,9 @@ async fn persistent_request_preserves_native_ids_signatures_system_and_mixed_res
                     model_group: &group,
                     tools: &[],
                 },
-                frona_harness::ExecutionControl::new(&frona_harness::DefaultBudget::default()),
+                frona_harness::harness::execution::ExecutionControl::new(
+                    &frona_harness::harness::budget::DefaultBudget::default(),
+                ),
             )
             .await
             .unwrap();
@@ -3350,7 +3354,9 @@ async fn persistent_request_compacts_then_reopens_the_saved_prefix_and_row_mappi
                 model_group: &group,
                 tools: &[],
             },
-            frona_harness::ExecutionControl::new(&frona_harness::DefaultBudget::default()),
+            frona_harness::harness::execution::ExecutionControl::new(
+                &frona_harness::harness::budget::DefaultBudget::default(),
+            ),
         )
         .await
         .unwrap();
@@ -3388,7 +3394,7 @@ async fn persistent_request_compacts_then_reopens_the_saved_prefix_and_row_mappi
         .unwrap();
     assert_eq!(
         request.messages[0],
-        frona_harness::inference::compaction::summary_message(
+        frona_harness::conversation::compaction::summary_message(
             &saved_summary.content,
             Some(&snapshot.render()),
         )
@@ -3419,11 +3425,11 @@ async fn persistent_request_compacts_then_reopens_the_saved_prefix_and_row_mappi
 async fn persistent_summary_and_main_call_consume_one_shared_allowance() {
     use frona::inference::InferenceResponse;
     use frona::inference::RuntimeControls;
-    use frona_harness::BudgetLimits;
-    use frona_harness::DefaultBudget;
-    use frona_harness::ExecutionStop;
-    use frona_harness::FailureKind;
-    use frona_harness::RunOutcome;
+    use frona_harness::harness::budget::BudgetLimits;
+    use frona_harness::harness::budget::DefaultBudget;
+    use frona_harness::harness::execution::ExecutionStop;
+    use frona_harness::harness::report::FailureKind;
+    use frona_harness::harness::report::RunOutcome;
     for direct_reply in [false, true] {
         let app = App::new().await;
         app.history(MessageRole::User, false).await;
@@ -3502,9 +3508,9 @@ async fn persistent_summary_and_main_call_consume_one_shared_allowance() {
 #[tokio::test]
 async fn required_summary_and_reply_writes_report_storage_stops() {
     use frona::inference::RuntimeControls;
-    use frona_harness::ExecutionStop;
-    use frona_harness::FailureKind;
-    use frona_harness::RunOutcome;
+    use frona_harness::harness::execution::ExecutionStop;
+    use frona_harness::harness::report::FailureKind;
+    use frona_harness::harness::report::RunOutcome;
     for summary in [true, false] {
         let app = App::with_window(if summary { 18_000 } else { 128_000 }).await;
         if summary {
@@ -3629,8 +3635,8 @@ async fn cancellation_during_final_runtime_write_keeps_durable_evidence_but_repo
     use frona::core::execution::NewExecution;
     use frona::inference::InferenceEventKind;
     use frona::inference::RuntimeControls;
-    use frona_harness::FailureKind;
-    use frona_harness::RunOutcome;
+    use frona_harness::harness::report::FailureKind;
+    use frona_harness::harness::report::RunOutcome;
     for direct_reply in [true, false] {
         let cancellation = CancellationToken::new();
         // A receiver waker runs synchronously when the production event bus
@@ -3672,7 +3678,7 @@ async fn cancellation_during_final_runtime_write_keeps_durable_evidence_but_repo
         let app = App::with_provider_and_events(
             128_000,
             true,
-            frona_harness::config::ProviderModel::Generic,
+            frona_harness::inference::config::ProviderModel::Generic,
             Some(events),
         )
         .await;

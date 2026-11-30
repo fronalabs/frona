@@ -1,5 +1,5 @@
 //! Author a page and interpret a human edit. Requires OPENAI_API_KEY.
-use frona_harness::{Harness, Model};
+use frona_harness::{harness::Harness, inference::Model};
 use frona_pkm::{
     model::{EntityCategory, KnowledgeConsolidationEntity, KnowledgeMemory, MemoryKind},
     page::{PageAuthor, PageAuthorInput},

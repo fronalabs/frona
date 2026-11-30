@@ -1,11 +1,8 @@
 //! Exercise the same single-attempt adapter as production provider calls.
 #![allow(dead_code)]
-use frona_harness::{
-    ModelAdapter, ModelOutput, ModelRequest,
-    inference::{
-        InferenceError,
-        provider::{ModelConfig, ModelProvider, RigModelAdapter, StreamToken},
-    },
+use frona_harness::inference::{
+    InferenceError, ModelAdapter, ModelOutput, ModelRequest,
+    provider::{ModelConfig, ModelProvider, RigModelAdapter, StreamToken},
 };
 use std::sync::Arc;
 

@@ -1,8 +1,8 @@
 pub const ENDPOINT: &str = "https://api.githubcopilot.com";
-pub fn protocol(model: &str) -> crate::config::ApiSurface {
+pub fn protocol(model: &str) -> crate::inference::config::ApiSurface {
     if model.to_ascii_lowercase().contains("codex") {
-        crate::config::ApiSurface::Responses
+        crate::inference::config::ApiSurface::Responses
     } else {
-        crate::config::ApiSurface::Completions
+        crate::inference::config::ApiSurface::Completions
     }
 }

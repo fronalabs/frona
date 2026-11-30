@@ -63,8 +63,8 @@ impl FileOutput {
         }
     }
 
-    pub(super) fn into_tool_output(self) -> crate::ToolResult {
-        use crate::{ToolContent, ToolError, ToolOutput};
+    pub(super) fn into_tool_output(self) -> crate::tools::ToolResult {
+        use crate::tools::{ToolContent, ToolError, ToolOutput};
         use base64::Engine;
         use rig_core::completion::message::{DocumentSourceKind, Image, ImageMediaType, MimeType};
         let (text, images) = match self {

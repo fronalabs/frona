@@ -18,7 +18,7 @@ use super::{ToolError, ToolRegistry, tool};
 /// Runtime tools retain their separate Cedar policy and explicit sibling grants.
 ///
 /// ```no_run
-/// # use frona_harness::{Harness, Model, workspace_read_tools};
+/// # use frona_harness::{harness::Harness, inference::Model, tools::workspace_read_tools};
 /// # async fn example(model: Model<'static>) -> Result<(), Box<dyn std::error::Error>> {
 /// let answer = Harness::new(model)
 ///     .run("Find and summarize the project notes")

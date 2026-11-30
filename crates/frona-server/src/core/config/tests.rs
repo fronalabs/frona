@@ -1,6 +1,6 @@
 use super::*;
-use frona_harness::config::ProviderModel;
-use frona_harness::config::{
+use frona_harness::inference::config::ProviderModel;
+use frona_harness::inference::config::{
     AnthropicParams, GeminiParams, GeminiThinkingConfig, OllamaParams, OpenAICompatParams,
 };
 use std::path::PathBuf;

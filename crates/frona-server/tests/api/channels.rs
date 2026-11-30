@@ -2136,6 +2136,7 @@ async fn channel_hitl_pause_renders_pending_hitls() {
     //    `notify_human::ask_user_question` would persist mid-turn.
     let tc = insert_tool_call(&setup.state, &setup.chat.id, &msg.id, 0, Some("ask user")).await;
     let hitl = frona::inference::hitl::Hitl {
+        request_id: None,
         prompt: "Which one?".into(),
         url: format!("/chats/{}", setup.chat.id),
         request: frona::inference::hitl::HitlRequest::Question {
@@ -2300,6 +2301,7 @@ async fn channel_button_resolution_resumes_inference() {
         success: false,
         duration_ms: 0,
         hitl: Some(frona::inference::hitl::Hitl {
+            request_id: None,
             prompt: "Continue?".into(),
             url: format!("/chats/{}", setup.chat.id),
             request: frona::inference::hitl::HitlRequest::Question {

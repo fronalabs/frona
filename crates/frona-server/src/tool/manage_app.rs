@@ -195,6 +195,7 @@ impl ManageAppTool {
             let prompt = format!("Deploy `{}`?", manifest.handle);
 
             return Ok(ToolOutput::text("").with_hitl(Hitl {
+                request_id: None,
                 prompt,
                 url: format!("{}/chat?id={}", self.public_base_url, chat.id),
                 request: HitlRequest::App {

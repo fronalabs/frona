@@ -18,7 +18,7 @@ Supply a configured harness and message-anchored evidence. This example accepts 
 existing harness so the application chooses its provider and credentials.
 
 ```rust no_run
-use frona_harness::Harness;
+use frona_harness::harness::Harness;
 use frona_pkm::{
     TranscriptEvidenceKind, TranscriptEvidenceSource,
     ingest::{Ingest, IngestInput},

@@ -10,8 +10,11 @@ use crate::{
 };
 use async_trait::async_trait;
 use frona_harness::{
-    ActionPosition, ActionResolution, HistoryEvent, HistoryRecord, HistoryWriteError,
-    HistoryWritePhase, HistoryWriter,
+    conversation::ActionResolution,
+    harness::report::ActionPosition,
+    persistence::{
+        HistoryEvent, HistoryRecord, HistoryWriteError, HistoryWritePhase, HistoryWriter,
+    },
 };
 use rig_core::completion::{AssistantContent, message::ToolCall as ProviderCall};
 use serde_json::Value;
@@ -219,7 +222,7 @@ impl MessageHistoryWriter {
     async fn resolve(
         &mut self,
         action: ActionPosition,
-        output: &frona_harness::ToolOutput,
+        output: &frona_harness::tools::ToolOutput,
         success: bool,
     ) -> Result<Value, AppError> {
         let mut record = self.begin(action).await?;
@@ -328,7 +331,8 @@ impl MessageHistoryWriter {
                 ));
             }
             // The chat driver owns context and terminal message lifecycle.
-            HistoryEvent::User { .. }
+            HistoryEvent::HostReply(_)
+            | HistoryEvent::User { .. }
             | HistoryEvent::Compacted { .. }
             | HistoryEvent::Finished { .. }
             | HistoryEvent::Stopped { .. } => {}
@@ -345,13 +349,13 @@ impl HistoryWriter for MessageHistoryWriter {
         })
     }
 }
-fn output_text(output: &frona_harness::ToolOutput) -> String {
+pub(super) fn output_text(output: &frona_harness::tools::ToolOutput) -> String {
     output
         .content
         .iter()
         .filter_map(|c| match c {
-            frona_harness::ToolContent::Text(t) => Some(t.text.clone()),
-            frona_harness::ToolContent::Json { value } => Some(value.to_string()),
+            frona_harness::tools::ToolContent::Text(t) => Some(t.text.clone()),
+            frona_harness::tools::ToolContent::Json { value } => Some(value.to_string()),
             _ => None,
         })
         .collect::<Vec<_>>()

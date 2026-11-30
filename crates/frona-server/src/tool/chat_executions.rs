@@ -2,7 +2,6 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use frona_harness::tools::{ToolExecutionError, ToolExecutions, ToolWait};
@@ -51,14 +50,14 @@ impl ChatExecutions {
         Ok(())
     }
 
-    fn claim(&self, id: &str, poll: &str) -> Option<String> {
+    fn claim(&self, id: &str, poll: &str) -> Result<Option<String>, ToolExecutionError> {
         let mut handles = self.handles.lock().expect("chat executions poisoned");
-        let entry = handles.get_mut(id).expect("observed execution exists");
+        let entry = handles.get_mut(id).ok_or(ToolExecutionError::Unavailable)?;
         if let Some(owner) = &entry.effect_owner {
-            return Some(owner.clone());
+            return Ok(Some(owner.clone()));
         }
         entry.effect_owner = Some(poll.to_owned());
-        None
+        Ok(None)
     }
 
     pub(crate) fn persisted(&self, id: &str, poll: &str) {
@@ -70,14 +69,15 @@ impl ChatExecutions {
         }
     }
 
-    pub async fn observe(
+    pub(super) async fn wait(
         &self,
         user_id: &str,
         chat_id: &str,
         id: &str,
-        max_wait: Duration,
-        steer: &CancellationToken,
-    ) -> Result<ToolWait, ToolExecutionError> {
+    ) -> Result<
+        Arc<frona_harness::tools::ToolResult<frona_harness::tools::ToolOutcome>>,
+        ToolExecutionError,
+    > {
         let manager = self
             .handles
             .lock()
@@ -86,10 +86,23 @@ impl ChatExecutions {
             .filter(|entry| entry.user_id == user_id && entry.chat_id == chat_id)
             .map(|entry| entry.manager.clone())
             .ok_or(ToolExecutionError::Unavailable)?;
-        let mut results = manager
-            .wait_batch(&[id.to_owned()], max_wait, steer)
-            .await?;
-        Ok(results.pop().expect("one execution was observed"))
+        manager.wait(id).await
+    }
+
+    async fn observe(
+        &self,
+        user_id: &str,
+        chat_id: &str,
+        id: &str,
+        steer: &CancellationToken,
+        batch: &frona_harness::tools::ToolBatchWait,
+    ) -> Result<ToolWait, ToolExecutionError> {
+        tokio::select! {
+            biased;
+            result = self.wait(user_id, chat_id, id) => result.map(ToolWait::Finished),
+            _ = steer.cancelled() => Ok(ToolWait::Running(id.to_owned())),
+            _ = batch.elapsed() => Ok(ToolWait::Running(id.to_owned())),
+        }
     }
 }
 
@@ -101,9 +114,8 @@ pub(super) struct WaitTool<'a> {
     pub state: &'a ChatExecutions,
     pub user_id: &'a str,
     pub chat_id: &'a str,
-    pub started: tokio::time::Instant,
-    pub max_wait: Duration,
     pub steer: &'a CancellationToken,
+    pub batch: frona_harness::tools::ToolBatchWait,
 }
 
 impl Drop for WaitTool<'_> {
@@ -130,31 +142,25 @@ pub(crate) fn wait_definition() -> rig_core::completion::request::ToolDefinition
 }
 
 #[async_trait::async_trait]
-impl frona_harness::Tool for WaitTool<'_> {
+impl frona_harness::tools::Tool for WaitTool<'_> {
     fn definition(&self) -> &rig_core::completion::request::ToolDefinition {
         &self.definition
     }
     async fn call(
         &mut self,
         args: serde_json::Value,
-        _: &frona_harness::ToolContext<'_>,
-    ) -> frona_harness::ToolResult {
-        use frona_harness::{ActionResolution, ToolError};
+        _: &frona_harness::tools::ToolContext<'_>,
+    ) -> frona_harness::tools::ToolResult<frona_harness::tools::ToolOutcome> {
+        use frona_harness::{conversation::ActionResolution, tools::ToolError};
         let id = super::str_arg(&args, "id")
             .ok_or_else(|| ToolError::failed("wait requires an execution id"))?;
         let outcome = self
             .state
-            .observe(
-                self.user_id,
-                self.chat_id,
-                id,
-                self.max_wait.saturating_sub(self.started.elapsed()),
-                self.steer,
-            )
+            .observe(self.user_id, self.chat_id, id, self.steer, &self.batch)
             .await
             .map_err(ToolError::failed)?;
         let mut resolution = outcome.resolution().map_err(|stop| {
-            ToolError::Feedback(frona_harness::ToolOutput::text(format!(
+            ToolError::Feedback(frona_harness::tools::ToolOutput::text(format!(
                 "Execution {id} ended: {stop}"
             )))
         })?;
@@ -173,7 +179,11 @@ impl frona_harness::Tool for WaitTool<'_> {
                 || effects.task_event.is_some()
                 || effects.system_prompt.is_some())
         {
-            if let Some(owner) = self.state.claim(id, &self.poll_id) {
+            if let Some(owner) = self
+                .state
+                .claim(id, &self.poll_id)
+                .map_err(ToolError::failed)?
+            {
                 let row = self
                     .service
                     .get_tool_call(&owner)
@@ -185,9 +195,9 @@ impl frona_harness::Tool for WaitTool<'_> {
                         && (!row.success || row.result != effects.text)
                         && !row.result.is_empty()
                     {
-                        let output = frona_harness::ToolOutput::text(row.result.clone());
+                        let output = frona_harness::tools::ToolOutput::text(row.result.clone());
                         return if row.success {
-                            Ok(output)
+                            Ok(frona_harness::tools::ToolOutcome::Finished(output))
                         } else {
                             Err(ToolError::Feedback(output))
                         };
@@ -196,18 +206,20 @@ impl frona_harness::Tool for WaitTool<'_> {
                         && let Some(hitl) = row.hitl
                         && hitl.status != crate::inference::tool_call::ToolStatus::Pending
                     {
-                        let output = frona_harness::ToolOutput::text(row.result);
+                        let output = frona_harness::tools::ToolOutput::text(row.result);
                         return if row.success
                             && hitl.status != crate::inference::tool_call::ToolStatus::Denied
                         {
-                            Ok(output)
+                            Ok(frona_harness::tools::ToolOutcome::Finished(output))
                         } else {
                             Err(ToolError::Feedback(output))
                         };
                     }
-                    return Ok(frona_harness::ToolOutput::text(format!(
-                        "Awaiting a response on tool call {owner}."
-                    )));
+                    return Ok(frona_harness::tools::ToolOutcome::Finished(
+                        frona_harness::tools::ToolOutput::text(format!(
+                            "Awaiting a response on tool call {owner}."
+                        )),
+                    ));
                 }
                 output.metadata = serde_json::Value::Null;
             } else {
@@ -221,13 +233,17 @@ impl frona_harness::Tool for WaitTool<'_> {
                 Err(ToolError::Feedback(result))
             }
         }
+        .map(frona_harness::tools::ToolOutcome::Finished)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use frona_harness::{DefaultBudget, ToolOutput, tool, tools::ManagedToolControl};
+    use frona_harness::{
+        harness::budget::DefaultBudget,
+        tools::{ManagedToolControl, ToolOutput, tool},
+    };
     use tokio::sync::Notify;
 
     #[tokio::test]
@@ -262,25 +278,24 @@ mod tests {
                 .unwrap();
             state.expose("u", "c", "tc42", &manager).unwrap();
         }
+        let batch = frona_harness::tools::ToolBatchWait::new(1, std::time::Duration::ZERO);
         steer.cancel();
         for (user, chat) in [("u", "other"), ("other", "c")] {
             assert!(matches!(
-                state
-                    .observe(user, chat, "tc42", Duration::ZERO, &steer)
-                    .await,
+                state.observe(user, chat, "tc42", &steer, &batch).await,
                 Err(ToolExecutionError::Unavailable)
             ));
         }
         assert!(
-            matches!(state.observe("u","c","tc42",Duration::from_secs(60),&steer).await.unwrap(),ToolWait::Running(id) if id=="tc42")
+            matches!(state.observe("u","c","tc42",&steer,&batch).await.unwrap(),ToolWait::Running(id) if id=="tc42")
         );
         release.notify_one();
         assert!(
-            matches!(state.observe("u","c","tc42",Duration::from_secs(60),&CancellationToken::new()).await.unwrap(),ToolWait::Finished(result) if result.as_ref().as_ref().unwrap() == &ToolOutput::text("built"))
+            matches!(state.observe("u","c","tc42",&CancellationToken::new(),&batch).await.unwrap(),ToolWait::Finished(result) if result.as_ref().as_ref().unwrap() == &frona_harness::tools::ToolOutcome::Finished(ToolOutput::text("built")))
         );
         assert!(matches!(
             ChatExecutions::default()
-                .observe("u", "c", "tc42", Duration::ZERO, &steer)
+                .observe("u", "c", "tc42", &steer, &batch)
                 .await,
             Err(ToolExecutionError::Unavailable)
         ));

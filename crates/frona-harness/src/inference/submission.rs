@@ -171,7 +171,7 @@ fn describe_payload(args: &serde_json::Value, validator: Option<&jsonschema::Val
 }
 
 #[cfg(test)]
-mod submission_tests {
+mod tests {
     use super::*;
 
     #[derive(Debug, PartialEq, serde::Deserialize, schemars::JsonSchema)]

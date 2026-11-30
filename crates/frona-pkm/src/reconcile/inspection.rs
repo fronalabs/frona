@@ -22,7 +22,7 @@ use crate::{
     },
     projection::{projection_rejection_details, validate_proposal_projection},
 };
-use frona_harness::Decision;
+use frona_harness::turn::Decision;
 use std::{
     collections::{HashMap, HashSet},
     sync::atomic::{AtomicBool, Ordering},

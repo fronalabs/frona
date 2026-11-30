@@ -7,14 +7,14 @@ use backon::Retryable;
 use rig_core::completion::Message as RigMessage;
 use rig_core::completion::request::ToolDefinition as RigToolDefinition;
 
-use crate::ExecutionControl;
+use crate::harness::execution::ExecutionControl;
 use crate::inference::context::{estimate_message_tokens, estimate_tokens, truncate_history};
 use crate::inference::error::InferenceError;
 use crate::inference::observation::{LatencyMetrics, Observations};
 use crate::inference::provider::ModelProvider;
 use crate::inference::provider::{ModelConfig, RigModelAdapter};
-use crate::inference::{ModelGroup, ModelRequest, config::RetryConfig};
-use crate::{ModelAdapter, ModelOutput};
+use crate::inference::{GroupRequest, ModelGroup, config::RetryConfig};
+use crate::inference::{ModelAdapter, ModelOutput};
 use std::collections::HashMap;
 
 /// Result of a retried operation with retry instrumentation. `retry_count` is
@@ -175,12 +175,13 @@ pub(crate) struct CompletedInference {
 
 pub(crate) async fn inference_with_retry_and_fallback(
     model_group: &ModelGroup,
-    request: ModelRequest<'_>,
+    request: GroupRequest<'_>,
     overflow: HistoryOverflow,
     execution: ExecutionControl<'_>,
     fallback_replay: FallbackReplay,
+    tokens: Option<tokio::sync::mpsc::Sender<crate::inference::provider::StreamToken>>,
 ) -> Result<CompletedInference, InferenceError> {
-    let ModelRequest {
+    let GroupRequest {
         overrides,
         input_token_estimate,
         system_prompt,
@@ -209,6 +210,25 @@ pub(crate) async fn inference_with_retry_and_fallback(
         input_token_estimate,
     );
 
+    let validation_failure = |error: InferenceError, output: &crate::inference::ModelOutput| {
+        // Once streamed prose can be visible, appending another attempt would
+        // mix two answers. Validation has already recorded the billed attempt.
+        if tokens.is_some()
+            && output.content.iter().any(|item| {
+                matches!(
+                    item,
+                    rig_core::message::AssistantContent::Text(_)
+                        | rig_core::message::AssistantContent::Reasoning(_)
+                )
+            })
+        {
+            InferenceError::Stop(crate::harness::execution::ExecutionStop::Stopped(
+                error.to_string(),
+            ))
+        } else {
+            error
+        }
+    };
     let ref_str = model_group.main.as_str();
     let start = Instant::now();
     match retry_controlled(
@@ -230,7 +250,7 @@ pub(crate) async fn inference_with_retry_and_fallback(
                     observations,
                     || {
                         adapter.generate(
-                            crate::ModelRequest {
+                            crate::inference::ModelRequest {
                                 system: system_prompt.into(),
                                 messages: request_history.clone(),
                                 tools: tools.clone(),
@@ -238,7 +258,7 @@ pub(crate) async fn inference_with_retry_and_fallback(
                                 max_tokens,
                                 temperature,
                             },
-                            None,
+                            tokens.clone(),
                         )
                     },
                     |output| output.usage.clone(),
@@ -252,7 +272,8 @@ pub(crate) async fn inference_with_retry_and_fallback(
                 0,
                 attempt_start,
             )
-            .await?;
+            .await
+            .map_err(|e| validation_failure(e, &output))?;
             Ok(output)
         },
     )
@@ -292,14 +313,14 @@ pub(crate) async fn inference_with_retry_and_fallback(
     for (idx, fallback) in model_group.fallbacks.iter().enumerate() {
         if matches!(fallback_replay, FallbackReplay::PortableOnly)
             && fallback.as_str() != model_group.main.as_str()
-            && !crate::model::portable_fallback_history(&history)
+            && !crate::inference::model::portable_fallback_history(&history)
         {
-            return Err(InferenceError::Stop(crate::ExecutionStop::Stopped(
-                format!(
+            return Err(InferenceError::Stop(
+                crate::harness::execution::ExecutionStop::Stopped(format!(
                     "cannot replay signed, opaque, dual-ID or multimodal history to fallback {}",
                     fallback.as_str()
-                ),
-            )));
+                )),
+            ));
         }
         let max_tokens = overrides
             .max_tokens
@@ -334,7 +355,7 @@ pub(crate) async fn inference_with_retry_and_fallback(
                     observations,
                     || {
                         adapter.generate(
-                            crate::ModelRequest {
+                            crate::inference::ModelRequest {
                                 system: system_prompt.into(),
                                 messages: request_history.clone(),
                                 tools: tools.clone(),
@@ -342,7 +363,7 @@ pub(crate) async fn inference_with_retry_and_fallback(
                                 max_tokens,
                                 temperature,
                             },
-                            None,
+                            tokens.clone(),
                         )
                     },
                     |output| output.usage.clone(),
@@ -356,7 +377,8 @@ pub(crate) async fn inference_with_retry_and_fallback(
                 (idx + 1) as u8,
                 attempt_start,
             )
-            .await?;
+            .await
+            .map_err(|e| validation_failure(e, &output))?;
             Ok(output)
         })
         .await
@@ -398,11 +420,11 @@ pub(crate) async fn inference_with_retry_and_fallback(
 
 pub(crate) async fn structured_inference_with_retry_and_fallback(
     model_group: &ModelGroup,
-    request: ModelRequest<'_>,
+    request: GroupRequest<'_>,
     schema: serde_json::Value,
     execution: ExecutionControl<'_>,
 ) -> Result<serde_json::Value, InferenceError> {
-    let ModelRequest {
+    let GroupRequest {
         overrides,
         system_prompt,
         history,
@@ -450,7 +472,7 @@ pub(crate) async fn structured_inference_with_retry_and_fallback(
                     observations,
                     || {
                         adapter.generate(
-                            crate::ModelRequest {
+                            crate::inference::ModelRequest {
                                 system: system_prompt.into(),
                                 messages: request_history.clone(),
                                 tools: Vec::new(),
@@ -540,7 +562,7 @@ pub(crate) async fn structured_inference_with_retry_and_fallback(
                     observations,
                     || {
                         adapter.generate(
-                            crate::ModelRequest {
+                            crate::inference::ModelRequest {
                                 system: system_prompt.into(),
                                 messages: request_history.clone(),
                                 tools: Vec::new(),

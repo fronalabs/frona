@@ -209,9 +209,10 @@ fn inference_details(error: &InferenceError) -> InferenceFailureDetails {
 mod tests {
     use super::*;
     use crate::core::Handle;
-    use frona_harness::{
+    use frona_harness::inference::{
         config::{ProviderModel, RetryConfig},
-        inference::{provider::ModelConfig, retry::retry_with_backoff},
+        provider::ModelConfig,
+        retry::retry_with_backoff,
     };
     use std::sync::atomic::{AtomicU32, Ordering};
 

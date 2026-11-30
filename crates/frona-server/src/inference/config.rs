@@ -1,7 +1,8 @@
 use crate::core::{Handle, config::ModelProviderConfig};
-use frona_harness::{
+use frona_harness::inference::{
+    InferenceError, ModelGroup,
     config::{InferenceConfig, ModelGroupConfig},
-    inference::{InferenceError, ModelGroup, provider::ModelProvider},
+    provider::ModelProvider,
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -94,8 +95,8 @@ impl ModelRegistryConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use frona_harness::config::OpenAiApi;
-    use frona_harness::config::ProviderModel;
+    use frona_harness::inference::config::OpenAiApi;
+    use frona_harness::inference::config::ProviderModel;
 
     fn registry(yaml: &str) -> ModelRegistryConfig {
         let config: crate::core::config::Config = serde_yaml::from_str(yaml).unwrap();

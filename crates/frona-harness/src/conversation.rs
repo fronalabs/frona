@@ -1,13 +1,16 @@
-//! In-memory conversation and action state shared by manual and automatic drivers.
-
-mod replay;
-pub use replay::{HistoryReplay, replay_history};
+//! Transcript state, action pairing and model-visible projections.
+mod actions;
+pub mod compaction;
+pub use compaction::{
+    CompactedView, CompactionConfig, CompactionError, CompactionLimits, CompactionPlan,
+    HistoryView, HistoryViewEntry,
+};
 mod checkpoint;
-pub use checkpoint::{CheckpointLoadError, CheckpointRef, LoadedCheckpoint};
+pub(crate) mod replay;
 
-use super::history::History;
-use super::history::HistoryWriter;
-use super::{
+use crate::persistence::record::HistoryWriter;
+use crate::persistence::record::RecordLog;
+use crate::persistence::{
     EffectState, HistoryCompletion, HistoryEvent, HistoryFailure, HistoryMode, HistoryRecord,
     SubmissionCompletion,
 };
@@ -19,9 +22,13 @@ use rig_core::completion::{
 use std::sync::Arc;
 use uuid::Uuid;
 
-use super::{
-    ActionPosition, ModelOutput, Progress, ReportHandle, RequestInput, ToolOutput,
-    progress::ProgressPublisher,
+use crate::{
+    harness::{
+        progress::{Progress, ProgressPublisher},
+        report::{ActionPosition, ReportHandle, RequestInput},
+    },
+    inference::ModelOutput,
+    tools::ToolOutput,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,10 +49,10 @@ pub enum ActionStatus {
 /// invocation occurred. Neither variant accepts an application refinement result.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ActionResolution {
-    Result(#[serde(with = "super::history::tool_output")] ToolOutput),
+    Result(#[serde(with = "crate::persistence::record::tool_output")] ToolOutput),
     /// An invoked tool failed ordinarily; the paired output is model feedback.
-    Failed(#[serde(with = "super::history::tool_output")] ToolOutput),
-    Rejected(#[serde(with = "super::history::tool_output")] ToolOutput),
+    Failed(#[serde(with = "crate::persistence::record::tool_output")] ToolOutput),
+    Rejected(#[serde(with = "crate::persistence::record::tool_output")] ToolOutput),
 }
 
 impl ActionResolution {
@@ -61,7 +68,7 @@ impl ActionResolution {
 /// still validates its identity and state, even if a caller reuses a reference.
 ///
 /// ```compile_fail
-/// use frona_harness::PendingAction;
+/// use frona_harness::conversation::PendingAction;
 /// fn duplicate(action: PendingAction) {
 ///     let _duplicate = action.clone();
 /// }
@@ -213,12 +220,12 @@ pub struct Conversation {
     status: ConversationStatus,
     report: Option<ReportHandle>,
     progress: ProgressPublisher,
-    history: History,
+    history: RecordLog,
     #[cfg(feature = "jsonl")]
-    pending_jsonl: Option<super::jsonl::JsonlContinuation>,
+    pending_jsonl: Option<crate::persistence::jsonl::JsonlContinuation>,
     instructions: String,
     mode: HistoryMode,
-    compacted: Option<super::CompactedView>,
+    compacted: Option<crate::conversation::CompactedView>,
 }
 
 /// Borrowed provenance for one projected model-facing conversation suffix.
@@ -232,8 +239,8 @@ pub struct ConversationInput<'a> {
 impl ConversationInput<'_> {
     pub fn execution<'a>(
         &'a self,
-        execution: super::ExecutionControl<'a>,
-    ) -> Result<super::ExecutionControl<'a>, ConversationError> {
+        execution: crate::harness::execution::ExecutionControl<'a>,
+    ) -> Result<crate::harness::execution::ExecutionControl<'a>, ConversationError> {
         if let (Some(expected), Some(actual)) =
             (self.conversation.report.as_ref(), execution.report_handle())
             && !expected.same_scope(actual)
@@ -255,7 +262,7 @@ impl Default for Conversation {
 impl Conversation {
     /// Start a fresh live suffix tracked by the supplied execution scope.
     /// Persisted host prefixes are not fabricated into live action history.
-    pub fn from_execution(execution: super::ExecutionControl<'_>) -> Self {
+    pub fn from_execution(execution: crate::harness::execution::ExecutionControl<'_>) -> Self {
         match execution.report_handle() {
             Some(report) => Self::default().with_report(report.clone()),
             None => Self::default(),
@@ -289,7 +296,9 @@ impl Conversation {
             .iter()
             .zip(selected.iter().zip(projected))
             .filter_map(|(entry, (selected, projected))| match entry {
-                super::HistoryViewEntry::Original(position) if selected == projected => {
+                crate::conversation::HistoryViewEntry::Original(position)
+                    if selected == projected =>
+                {
                     Some(*position)
                 }
                 _ => None,
@@ -301,7 +310,7 @@ impl Conversation {
         })
     }
 
-    fn empty_with_id(id: Uuid) -> Self {
+    pub(crate) fn empty_with_id(id: Uuid) -> Self {
         Self {
             id,
             messages: Vec::new(),
@@ -310,7 +319,7 @@ impl Conversation {
             status: ConversationStatus::Active,
             report: None,
             progress: ProgressPublisher::default(),
-            history: History::default(),
+            history: RecordLog::default(),
             #[cfg(feature = "jsonl")]
             pending_jsonl: None,
             instructions: String::new(),
@@ -322,20 +331,22 @@ impl Conversation {
 
 impl Conversation {
     /// The selected model-facing view, separate from immutable original messages.
-    pub fn model_view(&self) -> Result<super::HistoryView<'_>, super::CompactionError> {
+    pub fn model_view(
+        &self,
+    ) -> Result<crate::conversation::HistoryView<'_>, crate::conversation::CompactionError> {
         match &self.compacted {
-            Some(view) => super::HistoryView::from_compacted(&self.messages, view),
-            None => Ok(super::HistoryView::new(&self.messages)),
+            Some(view) => crate::conversation::HistoryView::from_compacted(&self.messages, view),
+            None => Ok(crate::conversation::HistoryView::new(&self.messages)),
         }
     }
 
-    pub fn compacted_view(&self) -> Option<&super::CompactedView> {
+    pub fn compacted_view(&self) -> Option<&crate::conversation::CompactedView> {
         self.compacted.as_ref()
     }
 
     pub(super) async fn commit_compaction(
         &mut self,
-        view: super::CompactedView,
+        view: crate::conversation::CompactedView,
         summarizer: String,
         output: ModelOutput,
     ) -> Result<(), ConversationError> {
@@ -369,21 +380,27 @@ impl Conversation {
     /// Attach a newly created JSONL writer before the first recorded transition.
     /// Configuration remains mutable until that transition commits `Opened`.
     #[cfg(feature = "jsonl")]
-    pub fn attach_jsonl(&mut self, writer: super::JsonlWriter) -> Result<(), super::JsonlError> {
+    pub fn attach_jsonl(
+        &mut self,
+        writer: crate::persistence::jsonl::JsonlWriter,
+    ) -> Result<(), crate::persistence::jsonl::JsonlError> {
         if self.pending_jsonl.is_some() || !self.history.can_attach_new() {
-            return Err(super::JsonlError::AlreadyAttached);
+            return Err(crate::persistence::jsonl::JsonlError::AlreadyAttached);
         }
         self.history.attach(Box::new(writer));
         Ok(())
     }
 
     #[cfg(feature = "jsonl")]
-    pub(super) fn attach_restored_jsonl(&mut self, writer: super::JsonlWriter) {
+    pub(super) fn attach_restored_jsonl(&mut self, writer: crate::persistence::jsonl::JsonlWriter) {
         self.history.attach_restored(Box::new(writer));
     }
 
     #[cfg(feature = "jsonl")]
-    pub(super) fn with_pending_jsonl(mut self, source: super::jsonl::JsonlContinuation) -> Self {
+    pub(super) fn with_pending_jsonl(
+        mut self,
+        source: crate::persistence::jsonl::JsonlContinuation,
+    ) -> Self {
         self.pending_jsonl = Some(source);
         self
     }
@@ -423,6 +440,11 @@ impl Conversation {
             }) => Some((instructions, mode)),
             _ => None,
         }
+    }
+
+    pub(crate) fn bind_hooks(&mut self, hooks: crate::harness::hooks::Hooks, turn: Option<String>) {
+        self.history.hooks = Some(hooks);
+        self.history.turn = turn;
     }
 
     /// Attach one owned writer before the first transition. Loaded histories
@@ -491,7 +513,11 @@ impl Conversation {
         if previous != ConversationStatus::Finished {
             self.status = ConversationStatus::Stopped;
         }
-        if let Err(failure) = self.history.commit(self.id, event, effect).await {
+        if let Err(failure) = self
+            .history
+            .commit(self.id, event, effect, &self.responses)
+            .await
+        {
             self.status = previous;
             self.mark_stopped();
             return Err(failure.into());
@@ -569,6 +595,7 @@ impl Conversation {
                 self.record_response_from(output, offered_tools, origin)
                     .await?;
             }
+            HistoryEvent::HostReply(reply) => self.push_host_reply(reply).await?,
             HistoryEvent::User { content, .. } => self.push_user(content).await?,
             HistoryEvent::ActionResolved { action, resolution } => {
                 self.resolve(
@@ -615,7 +642,7 @@ impl Conversation {
 
     pub(super) async fn stop_with_reason(
         &mut self,
-        category: super::FailureKind,
+        category: crate::harness::report::FailureKind,
         message: String,
     ) -> Result<(), ConversationError> {
         if let Some(failure) = self.history.failure() {
@@ -714,6 +741,9 @@ impl Conversation {
     pub fn responses(&self) -> &[ResponseRecord] {
         &self.responses
     }
+    pub(crate) fn reactivate(&mut self) {
+        self.status = ConversationStatus::Active;
+    }
     pub fn status(&self) -> ConversationStatus {
         self.status
     }
@@ -759,6 +789,19 @@ impl Conversation {
         self.model_view()
             .map(|view| view.messages())
             .map_err(|error| ConversationError::InvalidView(error.to_string()))
+    }
+
+    pub(crate) async fn push_host_reply(
+        &mut self,
+        reply: crate::harness::hooks::HostReply,
+    ) -> Result<(), ConversationError> {
+        self.require_ready()?;
+        self.ensure_history().await?;
+        let message = Message::assistant(&reply.text);
+        self.commit(HistoryEvent::HostReply(reply), EffectState::NoEffect)
+            .await?;
+        self.messages.push(message);
+        Ok(())
     }
 
     /// Add caller input or conversational feedback, without inventing call IDs.
@@ -1137,7 +1180,7 @@ impl Conversation {
     /// End unfinished work while retaining unresolved proposals and raw history.
     pub async fn stop(&mut self) -> Result<(), ConversationError> {
         self.stop_with_reason(
-            super::FailureKind::ApplicationStop,
+            crate::harness::report::FailureKind::ApplicationStop,
             "conversation stopped".into(),
         )
         .await
@@ -1187,7 +1230,4 @@ impl Conversation {
 }
 
 #[cfg(test)]
-mod recovery_tests;
-
-#[cfg(test)]
-mod projection_tests;
+mod tests;

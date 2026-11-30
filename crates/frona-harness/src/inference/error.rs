@@ -3,7 +3,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum InferenceError {
     #[error(transparent)]
-    Stop(#[from] crate::ExecutionStop),
+    Stop(#[from] crate::harness::execution::ExecutionStop),
 
     #[error("Provider not configured: {0}")]
     ProviderNotConfigured(String),
@@ -17,7 +17,7 @@ pub enum InferenceError {
     #[error("Invalid model output: {message}")]
     InvalidOutput {
         message: String,
-        output: Box<crate::ModelOutput>,
+        output: Box<crate::inference::ModelOutput>,
     },
 
     #[error("Streaming failed: {0}")]
@@ -76,7 +76,8 @@ impl InferenceError {
 
     pub fn is_cancelled(&self) -> bool {
         match self {
-            Self::Stop(crate::ExecutionStop::Cancelled(_)) | Self::Cancelled(_) => true,
+            Self::Stop(crate::harness::execution::ExecutionStop::Cancelled(_))
+            | Self::Cancelled(_) => true,
             Self::ModelFailed { source, .. } => source.is_cancelled(),
             Self::AllFallbacksFailed(errors) => errors.iter().any(Self::is_cancelled),
             _ => false,
@@ -84,10 +85,10 @@ impl InferenceError {
     }
 
     /// Classify nested terminal controls without losing provider provenance.
-    pub(crate) fn execution_failure_kind(&self) -> Option<crate::FailureKind> {
+    pub(crate) fn execution_failure_kind(&self) -> Option<crate::harness::report::FailureKind> {
         match self {
             Self::Stop(stop) => Some(stop.failure_kind()),
-            Self::Cancelled(_) => Some(crate::FailureKind::Cancelled),
+            Self::Cancelled(_) => Some(crate::harness::report::FailureKind::Cancelled),
             Self::ModelFailed { source, .. } => source.execution_failure_kind(),
             Self::AllFallbacksFailed(errors) => {
                 errors.iter().find_map(Self::execution_failure_kind)
@@ -97,13 +98,15 @@ impl InferenceError {
     }
 
     /// Extract a control without string matching, retaining ordinary failures.
-    pub fn into_execution_stop(self) -> Result<crate::ExecutionStop, Self> {
+    pub fn into_execution_stop(self) -> Result<crate::harness::execution::ExecutionStop, Self> {
         if !self.is_terminal() {
             return Err(self);
         }
         match self {
             Self::Stop(stop) => Ok(stop),
-            Self::Cancelled(reason) => Ok(crate::ExecutionStop::Cancelled(reason)),
+            Self::Cancelled(reason) => {
+                Ok(crate::harness::execution::ExecutionStop::Cancelled(reason))
+            }
             Self::ModelFailed { source, .. } => source.into_execution_stop(),
             Self::AllFallbacksFailed(mut errors) => {
                 let index = errors

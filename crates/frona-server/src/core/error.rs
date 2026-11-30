@@ -149,8 +149,8 @@ impl From<frona_sandbox::Error> for AppError {
     }
 }
 
-impl<T> From<frona_harness::Incomplete<T>> for AppError {
-    fn from(error: frona_harness::Incomplete<T>) -> Self {
+impl<T> From<frona_harness::turn::Incomplete<T>> for AppError {
+    fn from(error: frona_harness::turn::Incomplete<T>) -> Self {
         Self::Tool(error.to_string())
     }
 }

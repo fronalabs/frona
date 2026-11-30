@@ -1,4 +1,4 @@
-use crate::config::{ApiSurface, OpenAiApi, ProviderModel};
+use crate::inference::config::{ApiSurface, OpenAiApi, ProviderModel};
 use crate::inference::{error::InferenceError, provider::ModelConfig};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -68,7 +68,7 @@ pub trait ParameterMetadata {
 
 /// Describes settings for validation, UI descriptors, and override diagnostics.
 pub fn parameter_bindings(model: &ProviderModel) -> Vec<ParameterBinding> {
-    use crate::config::{
+    use crate::inference::config::{
         AnthropicParams, BedrockParams, CommonModelFields, GeminiParams, OllamaParams,
         OpenAICompatParams,
     };
@@ -263,7 +263,7 @@ fn request_parameters(
             }
         }
         ProviderModel::OpenAI {
-            api: Some(crate::config::OpenAiApi::Responses),
+            api: Some(crate::inference::config::OpenAiApi::Responses),
             params,
         } => {
             // Keep the legacy cap alias and forward-compatible reasoning strings.

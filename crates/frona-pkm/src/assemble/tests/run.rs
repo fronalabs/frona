@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_support::{Requests, output, tool_call};
 use crate::{classify::EntityProposal, model::EntityCategory};
-use frona_harness::Harness;
+use frona_harness::harness::Harness;
 use rig_core::completion::AssistantContent;
 use serde_json::{Value, json};
 

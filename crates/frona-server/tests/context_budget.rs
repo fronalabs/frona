@@ -22,12 +22,10 @@ use frona::{
         provider::service::ModelProviderService,
     },
 };
-use frona_harness::{
+use frona_harness::inference::{
     config::{ApiSurface, CredentialMethod},
-    inference::{
-        context::DEFAULT_CONTEXT_WINDOW,
-        provider::{ModelRef, ProviderModelList, ProviderModelListSource},
-    },
+    context::DEFAULT_CONTEXT_WINDOW,
+    provider::{ModelRef, ProviderModelList, ProviderModelListSource},
 };
 use frona_model_catalog::{
     ModelCatalogSnapshot,
@@ -214,7 +212,9 @@ async fn compaction_uses_catalog_budget_and_respects_configured_override() {
                     model_history: &model_history,
                     tools: &[],
                 },
-                frona_harness::ExecutionControl::new(&frona_harness::DefaultBudget::default()),
+                frona_harness::harness::execution::ExecutionControl::new(
+                    &frona_harness::harness::budget::DefaultBudget::default(),
+                ),
             )
             .await
             .unwrap();

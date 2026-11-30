@@ -7,7 +7,10 @@ use crate::{
     model::LinkOrigin,
     tools::ontology::{OntologyToolProfile, build_ontology_tools_with_overlay, overlay},
 };
-use frona_harness::{FailureKind, ManualError, RunOutcome};
+use frona_harness::{
+    harness::report::{FailureKind, RunOutcome},
+    turn::ManualError,
+};
 use std::{
     collections::HashSet,
     sync::{Arc, atomic::AtomicUsize},
@@ -21,7 +24,7 @@ pub(super) async fn run<'a, 'run, F>(
 ) -> Result<ClassifyOutput, Error>
 where
     'a: 'run,
-    F: FnOnce(Run<'run, Text>) -> Run<'run, Text> + Send,
+    F: FnOnce(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send,
 {
     if phase.max_submissions == 0 {
         return Err(Error::Internal(

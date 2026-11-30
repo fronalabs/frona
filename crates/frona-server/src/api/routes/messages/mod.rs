@@ -7,7 +7,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::stream::Stream;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::chat::message::models::{
     MessageQuery, MessageResponse, PaginatedMessagesResponse, ResolveToolRequest,
@@ -224,13 +224,13 @@ async fn event_stream(
     auth: AuthUser,
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
 
     state
         .broadcast_service
         .register_session(&auth.user_id, tx)
         .await;
 
-    let stream = UnboundedReceiverStream::new(rx);
+    let stream = ReceiverStream::new(rx);
     Sse::new(stream).keep_alive(KeepAlive::default())
 }

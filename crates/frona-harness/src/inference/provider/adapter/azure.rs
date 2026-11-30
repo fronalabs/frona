@@ -1,7 +1,7 @@
 //! Deployment-scoped Azure OpenAI with explicit API-key authentication.
 
-use crate::Handle;
-use crate::config::ModelProviderConfig;
+use crate::inference::Handle;
+use crate::inference::config::ModelProviderConfig;
 use crate::inference::{
     error::InferenceError,
     provider::{CredentialValidationError, ProviderAdmin, platform::ResolvedConnection},

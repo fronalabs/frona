@@ -4,6 +4,7 @@ use crate::core::error::AppError;
 use crate::storage::Attachment;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use surrealdb::types::SurrealValue;
 
 use super::generic::SurrealRepo;
 
@@ -11,8 +12,57 @@ pub type SurrealMessageRepo = SurrealRepo<Message>;
 
 const SELECT_CLAUSE: &str = "SELECT *, meta::id(id) as id";
 
+impl SurrealRepo<Message> {
+    /// A queued input has a UI row before it has a position in the model transcript.
+    pub(crate) async fn delivered_messages(
+        &self,
+        chat: &str,
+        after: Option<DateTime<Utc>>,
+    ) -> Result<Vec<Message>, AppError> {
+        let mut rows=self.db().query(format!("{SELECT_CLAUSE} FROM message WHERE chat_id=$chat AND session_state != 'queued' AND ($after IS NONE OR created_at>$after) ORDER BY created_at,id"))
+            .bind(("chat",chat.to_owned())).bind(("after",after)).await.map_err(|e|AppError::Database(e.to_string()))?;
+        rows.take(0).map_err(|e| AppError::Database(e.to_string()))
+    }
+}
+
 #[async_trait]
 impl MessageRepository for SurrealRepo<Message> {
+    async fn update_delivery(
+        &self,
+        id: &str,
+        previous: Option<crate::chat::message::models::MessageDelivery>,
+        delivery: Option<crate::chat::message::models::MessageDelivery>,
+    ) -> Result<(), AppError> {
+        // Compare the typed value: older records omit optional fields, while a
+        // freshly bound Surreal object can represent them explicitly as NONE.
+        #[derive(surrealdb::types::SurrealValue)]
+        #[surreal(crate = "surrealdb::types")]
+        struct CurrentDelivery {
+            delivery: Option<crate::chat::message::models::MessageDelivery>,
+        }
+        let db_error = |error: surrealdb::Error| AppError::Database(error.to_string());
+        let tx = self.db().clone().begin().await.map_err(db_error)?;
+        let mut result = tx
+            .query("SELECT delivery FROM type::record('message',$id)")
+            .bind(("id", id.to_owned()))
+            .await
+            .map_err(db_error)?;
+        let row: Option<CurrentDelivery> = result.take(0).map_err(db_error)?;
+        if row.is_none_or(|row| row.delivery != previous) {
+            tx.cancel().await.map_err(db_error)?;
+            return Err(AppError::Conflict("Delivery changed concurrently".into()));
+        }
+        tx.query("UPDATE type::record('message',$id) SET delivery=$delivery")
+            .bind(("id", id.to_owned()))
+            .bind(("delivery", delivery))
+            .await
+            .map_err(db_error)?
+            .check()
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(())
+    }
+
     async fn find_by_chat_id(&self, chat_id: &str) -> Result<Vec<Message>, AppError> {
         let query = format!(
             "{SELECT_CLAUSE} FROM message WHERE chat_id = $chat_id ORDER BY created_at ASC, id ASC"

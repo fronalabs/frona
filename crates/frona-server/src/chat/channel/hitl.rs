@@ -378,6 +378,7 @@ mod tests {
     #[test]
     fn render_default_text_contains_prompt_and_url() {
         let h = Hitl {
+            request_id: None,
             prompt: "Deploy notes?".into(),
             url: "https://app.example/chats/abc".into(),
             request: HitlRequest::App {

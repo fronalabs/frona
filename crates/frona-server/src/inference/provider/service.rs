@@ -33,9 +33,9 @@ use crate::{
         },
     },
 };
-use frona_harness::{
+use frona_harness::inference::{
     config::{AdapterId, ApiSurface, CredentialMethod, ModelGroupConfig},
-    inference::provider::platform::ProviderPlatform,
+    provider::platform::ProviderPlatform,
 };
 
 #[derive(Clone)]
@@ -264,7 +264,7 @@ impl ModelProviderService {
     pub fn compile(
         &self,
         mut model: frona_harness::inference::ModelConfig,
-        retry: frona_harness::config::RetryConfig,
+        retry: frona_harness::inference::config::RetryConfig,
         context_budget: usize,
     ) -> Result<frona_harness::inference::ModelGroup, frona_harness::inference::InferenceError>
     {
@@ -400,7 +400,7 @@ impl ModelProviderService {
             .map_err(invalid)?;
         let credential = match request.credential {
             CredentialInput::ApiKey { api_key } => CandidateCredential::New {
-                method: frona_harness::config::CredentialMethod::ApiKey,
+                method: frona_harness::inference::config::CredentialMethod::ApiKey,
                 document: if connection.brand == "github-copilot" {
                     serde_json::to_value(
                         crate::credential::managed::integration::copilot::Document {
@@ -1331,9 +1331,10 @@ mod tests {
 
     #[tokio::test]
     async fn named_lookup_is_exact_and_ad_hoc_compilation_requires_explicit_controls() {
-        use frona_harness::{
+        use frona_harness::inference::{
+            ModelConfig, ModelRef,
             config::{OpenAiApi, ProviderModel, RetryConfig},
-            inference::{ModelConfig, ModelRef, provider::ModelRequestSettings},
+            provider::ModelRequestSettings,
         };
         let (mut service, _directory) = fixture().await;
         let model: ModelGroupConfig = serde_json::from_value(json!({

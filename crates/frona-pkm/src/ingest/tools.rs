@@ -1,6 +1,6 @@
 use crate::tools::description;
 use crate::{Error, RecallProjection};
-use frona_harness::{ToolRegistry, tool};
+use frona_harness::tools::{ToolRegistry, tool};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::{

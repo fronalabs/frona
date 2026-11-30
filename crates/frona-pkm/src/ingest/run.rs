@@ -38,8 +38,17 @@ use crate::ingest::{
 use crate::model::{Episode, MemoryKind};
 use crate::path::normalize_path;
 use crate::{Error, TranscriptEvidenceKind};
-use frona_harness::{Decision, ExecutionStop, FailureKind, ManualError, ReportHandle, RunOutcome};
-use frona_harness::{Harness, Run, Text};
+use frona_harness::{
+    harness::Harness,
+    turn::{Text, TurnBuilder},
+};
+use frona_harness::{
+    harness::{
+        execution::ExecutionStop,
+        report::{FailureKind, ReportHandle, RunOutcome},
+    },
+    turn::{Decision, ManualError},
+};
 
 /// Mine one transcript into memories and provisional, untyped mention entities.
 /// Failure leaves the transcript watermark unchanged so the pass can retry it.
@@ -307,7 +316,7 @@ impl GroundingInspection {
 impl<'a> IngestRun<'a> {
     pub async fn run<F>(&self, configure: F) -> Result<IngestBatch, Error>
     where
-        F: FnOnce(Run<'a, Text>) -> Run<'a, Text> + Send,
+        F: FnOnce(TurnBuilder<'a, Text>) -> TurnBuilder<'a, Text> + Send,
     {
         let mut batch = self
             .extract(&self.input.transcript, configure)
@@ -327,7 +336,7 @@ impl<'a> IngestRun<'a> {
         configure: F,
     ) -> Result<(Batch, usize, usize, usize, AgentEvidenceMetrics), Error>
     where
-        F: FnOnce(Run<'a, Text>) -> Run<'a, Text> + Send,
+        F: FnOnce(TurnBuilder<'a, Text>) -> TurnBuilder<'a, Text> + Send,
     {
         let transcript_turns = self
             .input
@@ -564,7 +573,7 @@ impl<'a> IngestRun<'a> {
     /// to the caller, including the atomic batch/watermark commit.
     async fn extract<F>(&self, transcript: &str, configure: F) -> Result<Option<IngestBatch>, Error>
     where
-        F: FnOnce(Run<'a, Text>) -> Run<'a, Text> + Send,
+        F: FnOnce(TurnBuilder<'a, Text>) -> TurnBuilder<'a, Text> + Send,
     {
         if transcript.trim().is_empty() {
             return Ok(None);

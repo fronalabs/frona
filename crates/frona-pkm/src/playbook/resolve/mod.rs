@@ -8,7 +8,13 @@ use crate::{
     model::{EntityCategory, KnowledgeConsolidationEntity, KnowledgeMemory, PLAYBOOK_KIND_IRI},
     path::normalize_path,
 };
-use frona_harness::{FailureKind, Harness, Run, RunOutcome, Text};
+use frona_harness::{
+    harness::{
+        Harness,
+        report::{FailureKind, RunOutcome},
+    },
+    turn::{Text, TurnBuilder},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -87,7 +93,7 @@ impl<'a> PlaybookResolve<'a> {
     ) -> Result<Vec<ResolvedPlaybook>, Error>
     where
         'a: 'run,
-        F: FnOnce(Run<'run, Text>) -> Run<'run, Text> + Send,
+        F: FnOnce(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send,
     {
         let candidate = &input.candidate;
         let memories: Vec<_> = input

@@ -18,7 +18,10 @@ use crate::{
     ontology::{Ontology, individual_iri, path_from_individual, sparql},
     projection::{projection_rejection_details, validate_proposal_projection},
 };
-use frona_harness::{Decision, FailureKind, ManualError, Run, RunOutcome, Text};
+use frona_harness::{
+    harness::report::{FailureKind, RunOutcome},
+    turn::{Decision, ManualError, Text, TurnBuilder},
+};
 use oxigraph::{sparql::QueryResults, store::Store};
 use oxrdf::{Term, Triple};
 use std::{
@@ -258,7 +261,7 @@ impl<'h, 'model> ResolveRun<'h, 'model> {
         configure: F,
     ) -> Result<IdentityConversation, Error>
     where
-        F: FnOnce(Run<'run, Text>) -> Run<'run, Text> + Send,
+        F: FnOnce(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send,
         'h: 'run,
         'model: 'run,
     {

@@ -351,7 +351,7 @@ impl frona_harness::inference::provider::ModelProvider for ForbidToolsProvider {
                     panic!("Signal mode must not enter the agentic tool loop");
                 }
                 script.structured_calls.fetch_add(1, Ordering::SeqCst);
-                helpers::rig::reply(frona_harness::ModelOutput::new(
+                helpers::rig::reply(frona_harness::inference::ModelOutput::new(
                     vec![rig_core::message::AssistantContent::ToolCall(
                         rig_core::message::ToolCall::from_wire(
                             "extract",
@@ -361,7 +361,7 @@ impl frona_harness::inference::provider::ModelProvider for ForbidToolsProvider {
                             ),
                         ),
                     )],
-                    frona_harness::UsageReport::Reported(Default::default()),
+                    frona_harness::inference::UsageReport::Reported(Default::default()),
                 ))
             }),
         ))

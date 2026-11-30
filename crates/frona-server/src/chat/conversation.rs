@@ -14,8 +14,8 @@
 //! the main turn, including actual summary generation and provider retries.
 
 use frona_harness::{
-    HistoryView, ModelRequest,
-    inference::{ModelGroup, context::InputTokenEstimate},
+    conversation::HistoryView,
+    inference::{ModelGroup, ModelRequest, context::InputTokenEstimate},
 };
 use rig_core::completion::request::ToolDefinition;
 
@@ -59,7 +59,7 @@ pub struct ChatHistoryReader<'a> {
 }
 
 #[async_trait::async_trait]
-impl frona_harness::HistoryReader for ChatHistoryReader<'_> {
+impl frona_harness::persistence::HistoryReader for ChatHistoryReader<'_> {
     type Error = AppError;
 
     async fn read_messages(&self) -> Result<Vec<rig_core::completion::Message>, AppError> {
@@ -148,7 +148,7 @@ impl PersistentConversation {
         &mut self,
         compactor: &ChatCompactor,
         request: PersistentRequest<'_>,
-        execution: frona_harness::ExecutionControl<'_>,
+        execution: frona_harness::harness::execution::ExecutionControl<'_>,
     ) -> Result<ModelRequest, AppError> {
         let outcome = compactor
             .compact_chat(
@@ -190,6 +190,6 @@ impl PersistentConversation {
     }
 }
 
-fn invalid_history(error: frona_harness::CompactionError) -> AppError {
+fn invalid_history(error: frona_harness::conversation::CompactionError) -> AppError {
     AppError::Validation(format!("Invalid persisted conversation: {error}"))
 }

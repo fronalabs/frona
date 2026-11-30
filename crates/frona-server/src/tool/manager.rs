@@ -141,7 +141,7 @@ impl AgentTool for AuthorizedTool {
         tool_name: &str,
         arguments: Value,
         ctx: &InferenceContext,
-        control: &frona_harness::ToolContext<'_>,
+        control: &frona_harness::tools::ToolContext<'_>,
     ) -> Result<ToolOutput, AppError> {
         if let Some(denial) = self.denial(tool_name, ctx).await? {
             return Ok(denial);

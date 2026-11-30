@@ -298,6 +298,7 @@ async fn batched_resolve_resumes_agent_loop() {
             success: false,
             duration_ms: 0,
             hitl: Some(Hitl {
+                request_id: None,
                 prompt: format!("Q{i}?"),
                 url: format!("/chats/{chat_id}"),
                 request: HitlRequest::Question {

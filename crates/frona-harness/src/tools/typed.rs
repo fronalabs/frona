@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::registry::validate_name;
-use super::{IntoToolOutput, Tool, ToolContext, ToolError, ToolRegistrationError, ToolResult};
+use super::{IntoToolOutcome, Tool, ToolContext, ToolError, ToolRegistrationError, ToolResult};
 
 /// Create a typed tool without a database or runtime context. The callback's
 /// future may capture borrowed application references, but cannot lend a mutable
@@ -21,7 +21,7 @@ pub fn tool<A, O, F, Fut>(
 ) -> Result<impl Tool + use<A, O, F, Fut>, ToolRegistrationError>
 where
     A: DeserializeOwned + JsonSchema + Send,
-    O: IntoToolOutput,
+    O: IntoToolOutcome,
     F: FnMut(A) -> Fut + Send,
     Fut: Future<Output = Result<O, ToolError>> + Send,
 {
@@ -38,7 +38,7 @@ pub fn tool_with_context<A, O, F>(
 ) -> Result<impl Tool + use<A, O, F>, ToolRegistrationError>
 where
     A: DeserializeOwned + JsonSchema + Send,
-    O: IntoToolOutput,
+    O: IntoToolOutcome,
     F: for<'ctx> FnMut(A, ToolContext<'ctx>) -> ToolFuture<'ctx, O> + Send,
 {
     typed_tool(name.into(), description.into(), ContextHandler(handler))
@@ -82,7 +82,7 @@ pub(super) trait TypedHandler<A>: Send {
         &mut self,
         arguments: A,
         context: &ToolContext<'_>,
-    ) -> impl Future<Output = ToolResult> + Send;
+    ) -> impl Future<Output = ToolResult<crate::tools::ToolOutcome>> + Send;
 }
 
 struct PlainHandler<F>(F);
@@ -91,25 +91,33 @@ struct ContextHandler<F>(F);
 impl<A, O, F, Fut> TypedHandler<A> for PlainHandler<F>
 where
     A: Send,
-    O: IntoToolOutput,
+    O: IntoToolOutcome,
     F: FnMut(A) -> Fut + Send,
     Fut: Future<Output = Result<O, ToolError>> + Send,
 {
-    async fn call(&mut self, arguments: A, _context: &ToolContext<'_>) -> ToolResult {
-        (self.0)(arguments).await?.into_tool_output()
+    async fn call(
+        &mut self,
+        arguments: A,
+        _context: &ToolContext<'_>,
+    ) -> ToolResult<crate::tools::ToolOutcome> {
+        (self.0)(arguments).await?.into_tool_outcome()
     }
 }
 
 impl<A, O, F> TypedHandler<A> for ContextHandler<F>
 where
     A: Send,
-    O: IntoToolOutput,
+    O: IntoToolOutcome,
     F: for<'ctx> FnMut(A, ToolContext<'ctx>) -> ToolFuture<'ctx, O> + Send,
 {
-    async fn call(&mut self, arguments: A, context: &ToolContext<'_>) -> ToolResult {
+    async fn call(
+        &mut self,
+        arguments: A,
+        context: &ToolContext<'_>,
+    ) -> ToolResult<crate::tools::ToolOutcome> {
         (self.0)(arguments, context.clone())
             .await?
-            .into_tool_output()
+            .into_tool_outcome()
     }
 }
 
@@ -123,7 +131,11 @@ where
         &self.definition
     }
 
-    async fn call(&mut self, arguments: Value, context: &ToolContext<'_>) -> ToolResult {
+    async fn call(
+        &mut self,
+        arguments: Value,
+        context: &ToolContext<'_>,
+    ) -> ToolResult<crate::tools::ToolOutcome> {
         // Rig normalizes a parameterless call's null arguments to an empty
         // object. Unit callbacks still decode as null; other schemas keep the
         // provider's object unchanged and undergo their usual validation.

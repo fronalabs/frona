@@ -6,6 +6,7 @@
 
 mod helpers;
 
+use frona_harness::turn::dispatch;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -418,8 +419,13 @@ async fn send_message_filtered_in_non_heartbeat_chat_of_heartbeat_agent() {
 async fn portable_send_message_resolver_uses_shared_model_budget_before_sending() {
     use frona::tool::InferenceContext;
     use frona_harness::{
-        BudgetLimits, Conversation, DefaultBudget, ExecutionControl, ExecutionStop, ModelOutput,
-        ToolDispatchError, UsageReport,
+        conversation::Conversation,
+        harness::{
+            budget::{BudgetLimits, DefaultBudget},
+            execution::{ExecutionControl, ExecutionStop},
+        },
+        inference::{ModelOutput, UsageReport},
+        tools::ToolDispatchError,
     };
     use rig_core::completion::{
         AssistantContent,
@@ -480,7 +486,9 @@ async fn portable_send_message_resolver_uses_shared_model_budget_before_sending(
         .await;
     let mut tools = legacy
         .portable(&ctx, |output| {
-            Ok(frona_harness::ToolOutput::text(output.text_content()))
+            Ok(frona_harness::tools::ToolOutput::text(
+                output.text_content(),
+            ))
         })
         .unwrap();
     let mut conversation = Conversation::default();
@@ -504,14 +512,14 @@ async fn portable_send_message_resolver_uses_shared_model_budget_before_sending(
         model_attempts: Some(0),
         ..Default::default()
     });
-    let error = conversation
-        .execute_tool(
-            &actions.actions[0],
-            &mut tools,
-            ExecutionControl::new(&budget),
-        )
-        .await
-        .unwrap_err();
+    let error = dispatch::execute_tool(
+        &mut conversation,
+        &actions.actions[0],
+        &mut tools,
+        ExecutionControl::new(&budget),
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(
             error,
@@ -1089,13 +1097,15 @@ async fn caller_owned_run_records_hitl_before_stopping_without_continuation() {
         .unwrap()
         .before_tool(move |_| {
             calls.fetch_add(1, Ordering::Relaxed);
-            async { Ok::<_, ()>(frona_harness::ToolDecision::Execute) }
+            async { Ok::<_, ()>(frona_harness::tools::ToolDecision::Execute) }
         })
         .await;
     assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
     assert!(matches!(
         result.unwrap_err().reason,
-        frona_harness::ManualError::Stop(frona_harness::ExecutionStop::Stopped(_))
+        frona_harness::turn::ManualError::Stop(
+            frona_harness::harness::execution::ExecutionStop::Stopped(_)
+        )
     ));
     assert_eq!(provider.histories().len(), 1);
     let rows = state.chat_service.get_tool_calls(&chat).await.unwrap();

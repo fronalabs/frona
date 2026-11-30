@@ -19,13 +19,11 @@ use frona::inference::usage::{
     UsageContext, UsageService,
 };
 use frona::inference::{structured_inference, text_inference};
-use frona_harness::{
+use frona_harness::inference::{
+    ModelGroup,
     config::RetryConfig,
-    inference::{
-        ModelGroup,
-        error::InferenceError,
-        provider::{ModelConfig, ModelProvider},
-    },
+    error::InferenceError,
+    provider::{ModelConfig, ModelProvider},
 };
 use frona_model_catalog::catalog::Cost;
 use frona_model_catalog::{ModelCatalogSnapshot, ModelCatalogStore, ModelEntry};
@@ -929,10 +927,7 @@ async fn top_chats_by_user_skips_rootless_rows() {
 #[tokio::test]
 async fn normalized_prompt_usage_agrees_across_storage_rollups_sse_and_metrics() {
     use frona::core::Handle;
-    use frona_harness::{
-        config::ProviderModel,
-        inference::{Usage, observation::LatencyMetrics},
-    };
+    use frona_harness::inference::{Usage, config::ProviderModel, observation::LatencyMetrics};
     use serde_json::json;
 
     let metrics = frona::core::metrics::setup_metrics_recorder();
@@ -952,7 +947,7 @@ async fn normalized_prompt_usage_agrees_across_storage_rollups_sse_and_metrics()
         },
     );
     let broadcast = BroadcastService::new();
-    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, mut events) = tokio::sync::mpsc::channel(256);
     broadcast.register_session("normalized-usage", sender).await;
     let svc = UsageService::new(
         ModelCatalogStore::new(snapshot),

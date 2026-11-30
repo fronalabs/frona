@@ -299,9 +299,9 @@ mod tests {
     fn calibrated_input_is_bound_to_model_provider_system_history_and_tools() {
         let mut model = crate::inference::ModelConfig {
             catalog_provider: String::new(),
-            provider_handle: crate::Handle::const_validated("fixture"),
+            provider_handle: crate::inference::Handle::const_validated("fixture"),
             model_id: "model".into(),
-            provider: crate::config::ProviderModel::Generic,
+            provider: crate::inference::config::ProviderModel::Generic,
             request_settings: Default::default(),
         };
         let history = vec![RigMessage::user("exact history")];
@@ -348,7 +348,7 @@ mod tests {
             None
         );
         model.model_id = "model".into();
-        model.provider = crate::config::ProviderModel::Anthropic {
+        model.provider = crate::inference::config::ProviderModel::Anthropic {
             params: Default::default(),
         };
         assert_eq!(

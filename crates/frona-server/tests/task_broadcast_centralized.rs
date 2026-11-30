@@ -24,11 +24,11 @@ async fn test_db() -> Surreal<Db> {
 async fn setup() -> (
     TaskService,
     Surreal<Db>,
-    mpsc::UnboundedReceiver<Result<axum::response::sse::Event, std::convert::Infallible>>,
+    mpsc::Receiver<Result<axum::response::sse::Event, std::convert::Infallible>>,
 ) {
     let db = test_db().await;
     let broadcast = BroadcastService::new();
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(256);
     broadcast.register_session("user-1", tx).await;
     let svc = TaskService::new(SurrealRepo::new(db.clone()), broadcast);
     (svc, db, rx)
@@ -36,7 +36,7 @@ async fn setup() -> (
 
 /// SSE dispatch is async; sleep briefly so events land before we count.
 async fn drain_events(
-    rx: &mut mpsc::UnboundedReceiver<Result<axum::response::sse::Event, std::convert::Infallible>>,
+    rx: &mut mpsc::Receiver<Result<axum::response::sse::Event, std::convert::Infallible>>,
 ) -> usize {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut count = 0;

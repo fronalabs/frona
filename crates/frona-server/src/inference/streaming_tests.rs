@@ -3,18 +3,15 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use frona_harness::{
-    Handle,
+use frona_harness::inference::{
+    GroupRequest, Handle, ModelConfig, ModelGroup, RequestOverrides, Usage,
     config::{ProviderModel, RetryConfig},
-    inference::{
-        ModelConfig, ModelGroup, ModelRequest, RequestOverrides, Usage,
-        error::InferenceError,
-        observation::{
-            AttemptObservation, AttemptOutcome, InferenceObserver, ObservationError, Observations,
-            UsageObservation,
-        },
-        provider::{ModelProvider, ModelRequestSettings},
+    error::InferenceError,
+    observation::{
+        AttemptObservation, AttemptOutcome, InferenceObserver, ObservationError, Observations,
+        UsageObservation,
     },
+    provider::{ModelProvider, ModelRequestSettings},
 };
 use rig_core::completion::{AssistantContent, Message};
 
@@ -84,9 +81,9 @@ impl ModelProvider for RecordingProvider {
                 } else {
                     vec![AssistantContent::text("ok")]
                 };
-                crate::rig_fixture::reply(frona_harness::ModelOutput::new(
+                crate::rig_fixture::reply(frona_harness::inference::ModelOutput::new(
                     content,
-                    frona_harness::UsageReport::Reported(
+                    frona_harness::inference::UsageReport::Reported(
                         Usage::new()
                             .input_tokens(Some(2))
                             .output_tokens(Some(1))
@@ -177,8 +174,8 @@ impl InferenceObserver for RecordingObserver {
     }
 }
 
-fn request(observations: Observations<'_>, overrides: RequestOverrides) -> ModelRequest<'_> {
-    ModelRequest {
+fn request(observations: Observations<'_>, overrides: RequestOverrides) -> GroupRequest<'_> {
+    GroupRequest {
         input_token_estimate: None,
         system_prompt: "fixture",
         history: vec![Message::user("hello")],
@@ -225,8 +222,10 @@ async fn all_execution_modes_share_fallbacks_and_per_request_overrides_are_isola
         .stream_inference(
             request(observations, RequestOverrides::default()),
             &EventSender::noop(),
-            frona_harness::ExecutionControl::new(&frona_harness::DefaultBudget::default())
-                .with_cancellation(&tokio_util::sync::CancellationToken::new()),
+            frona_harness::harness::execution::ExecutionControl::new(
+                &frona_harness::harness::budget::DefaultBudget::default(),
+            )
+            .with_cancellation(&tokio_util::sync::CancellationToken::new()),
             &mut accumulated,
         )
         .await

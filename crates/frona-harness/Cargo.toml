@@ -73,5 +73,9 @@ tempfile = "3"
 name = "jsonl"
 required-features = ["jsonl"]
 
+[[example]]
+name = "session_jsonl"
+required-features = ["jsonl"]
+
 [package.metadata.docs.rs]
 all-features = true

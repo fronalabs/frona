@@ -11,7 +11,10 @@ use crate::{
     model::{KnowledgeEntity, KnowledgeEntityLink, KnowledgeMemory, classify_memories},
     ontology::PrefixMap,
 };
-use frona_harness::{Harness, Run, Text};
+use frona_harness::{
+    harness::Harness,
+    turn::{Text, TurnBuilder},
+};
 use projection::{MarkdownPage, canonicalize_wikilinks, compose_page, sha256_hex};
 pub use prompts::PageAuthorPrompts;
 use render::{deterministic_body, list_or, replacement_allowed};
@@ -128,7 +131,7 @@ impl<'a> PageAuthor<'a> {
     ) -> Result<PageAuthorOutput, Error>
     where
         'a: 'run,
-        F: FnOnce(Run<'run, Text>) -> Run<'run, Text> + Send,
+        F: FnOnce(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send,
     {
         self.check_cancelled()?;
         let (current, history) = classify_memories(&input.memories);
@@ -191,7 +194,7 @@ impl<'a> PageAuthor<'a> {
     ) -> Result<Option<MarkdownPage>, Error>
     where
         'a: 'run,
-        F: FnOnce(Run<'run, Text>) -> Run<'run, Text> + Send,
+        F: FnOnce(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send,
     {
         let cur = list_or(current, "(none)", &input.timezone);
         let old = list_or(history, "(none — nothing has changed)", &input.timezone);
@@ -240,8 +243,8 @@ impl<'a> PageAuthor<'a> {
             Err(incomplete) => {
                 if matches!(
                     incomplete.report.outcome,
-                    Some(frona_harness::RunOutcome::Incomplete {
-                        kind: frona_harness::FailureKind::Cancelled,
+                    Some(frona_harness::harness::report::RunOutcome::Incomplete {
+                        kind: frona_harness::harness::report::FailureKind::Cancelled,
                         ..
                     })
                 ) {

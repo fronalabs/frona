@@ -10,7 +10,7 @@ use crate::{
     ontology::{Ontology, PrefixMap, SchemaEdit},
     projection::{projection_rejection_details, validate_proposal_projection},
 };
-use frona_harness::Decision;
+use frona_harness::turn::Decision;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::{

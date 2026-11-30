@@ -21,7 +21,13 @@ use crate::{
 use adjudicate::{
     AdjudicationResult, Decision, GateOutcome, Proposal, ProposalKind, gate, partition_proposals,
 };
-use frona_harness::{FailureKind, Harness, Incomplete, Run, RunOutcome, Text};
+use frona_harness::{
+    harness::{
+        Harness,
+        report::{FailureKind, RunOutcome},
+    },
+    turn::{Incomplete, Text, TurnBuilder},
+};
 mod prompts;
 pub use prompts::AssemblePrompts;
 mod interface;
@@ -183,7 +189,7 @@ fn retained_for_salvage(
 impl<'a, 'run, F> AssembleRun<'a, 'run, F>
 where
     'a: 'run,
-    F: Fn(Run<'run, Text>) -> Run<'run, Text> + Send + Sync,
+    F: Fn(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send + Sync,
 {
     /// Finalise the pass. The pass's undeclared
     /// terms are put to the model as a batch; it decides each one (declare / align /

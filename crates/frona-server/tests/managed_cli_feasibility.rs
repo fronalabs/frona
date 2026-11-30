@@ -13,7 +13,7 @@ const LIMIT: usize = 4096;
 #[test]
 fn failed_gates_leave_both_managed_auth_methods_unavailable() {
     use frona::core::{Handle, config::ModelProviderConfig};
-    use frona_harness::config::CredentialMethod;
+    use frona_harness::inference::config::CredentialMethod;
     for brand in ["anthropic", "google"] {
         let connection = frona::inference::provider::resolve_connection(
             &Handle::try_new(brand).unwrap(),

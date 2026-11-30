@@ -1,4 +1,4 @@
-use crate::{DefaultBudget, ExecutionControl};
+use crate::harness::{budget::DefaultBudget, execution::ExecutionControl};
 use std::{collections::HashMap, sync::Arc};
 
 use rig_core::completion::request::ToolDefinition;
@@ -43,7 +43,7 @@ pub struct RequestOverrides {
     pub temperature: Option<f64>,
 }
 
-pub struct ModelRequest<'a> {
+pub struct GroupRequest<'a> {
     pub input_token_estimate: Option<crate::inference::context::InputTokenEstimate>,
     pub system_prompt: &'a str,
     pub history: Vec<Message>,
@@ -89,7 +89,7 @@ impl ModelGroup {
 
     pub async fn inference(
         &self,
-        request: ModelRequest<'_>,
+        request: GroupRequest<'_>,
     ) -> Result<ModelResponse, InferenceError> {
         let budget = DefaultBudget::default();
         self.inference_controlled(request, ExecutionControl::new(&budget))
@@ -98,7 +98,7 @@ impl ModelGroup {
 
     pub async fn inference_controlled(
         &self,
-        request: ModelRequest<'_>,
+        request: GroupRequest<'_>,
         execution: ExecutionControl<'_>,
     ) -> Result<ModelResponse, InferenceError> {
         let (execution, report) = execution.begin_model_call(&self.main);
@@ -108,6 +108,7 @@ impl ModelGroup {
             retry::HistoryOverflow::TruncateOldest,
             execution,
             retry::FallbackReplay::Configured,
+            None,
         )
         .await;
         if let Some(report) = report {
@@ -122,7 +123,7 @@ impl ModelGroup {
     /// Generate without trimming the selected history, using the turn's shared controls.
     pub async fn inference_preserving_history_controlled(
         &self,
-        request: ModelRequest<'_>,
+        request: GroupRequest<'_>,
         execution: ExecutionControl<'_>,
     ) -> Result<ModelResponse, InferenceError> {
         let (execution, report) = execution.begin_model_call(&self.main);
@@ -132,6 +133,7 @@ impl ModelGroup {
             retry::HistoryOverflow::Reject,
             execution,
             retry::FallbackReplay::Configured,
+            None,
         )
         .await;
         if let Some(report) = report {
@@ -145,7 +147,7 @@ impl ModelGroup {
 
     pub async fn structured_inference(
         &self,
-        request: ModelRequest<'_>,
+        request: GroupRequest<'_>,
         schema: serde_json::Value,
     ) -> Result<serde_json::Value, InferenceError> {
         let budget = DefaultBudget::default();
@@ -155,7 +157,7 @@ impl ModelGroup {
 
     pub async fn structured_inference_controlled(
         &self,
-        request: ModelRequest<'_>,
+        request: GroupRequest<'_>,
         schema: serde_json::Value,
         execution: ExecutionControl<'_>,
     ) -> Result<serde_json::Value, InferenceError> {

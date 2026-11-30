@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::{allowance::ResearchAllowance, str_arg};
 use crate::Error;
-use frona_harness::{ToolOutput, ToolRegistry};
+use frona_harness::tools::{ToolOutput, ToolRegistry};
 
 use crate::ontology::sparql::{self, term_lexical};
 use crate::ontology::{Ontology, PrefixMap, SchemaEdit, ValidationDiagnostic};

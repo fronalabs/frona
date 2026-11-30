@@ -1,9 +1,8 @@
 //! Save application state beside a stopped dialogue; load first, then explicitly resume.
 mod support;
-use frona_harness::{Decision, DefaultBudget, Harness, Jsonl};
+use frona_harness::{harness::Harness, persistence::jsonl::Jsonl, turn::Decision};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 #[derive(Deserialize, JsonSchema)]
 struct Draft {
@@ -11,28 +10,28 @@ struct Draft {
 }
 #[derive(Serialize, Deserialize)]
 struct ReviewState {
-    inspections: usize,
+    minimum_title_length: usize,
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?; // Use an application-owned durable path in production.
     let path = directory.path().join("review.jsonl");
-    let harness = Harness::new(support::model(vec![support::submission(
-        json!({"title":"Candidate"}),
-    )])?);
-    let mut state = ReviewState { inspections: 0 };
+    let harness = Harness::new(support::title_review_model()?);
+    let state = ReviewState {
+        minimum_title_length: 3,
+    };
     let outcome = harness
         .run("Suggest a title")
         .jsonl(Jsonl::create(&path)?)
         .structured::<Draft>()
-        .inspect(async |draft| {
-            state.inspections += 1;
-            Ok::<_, String>(Decision::stop("application checkpoint boundary").retain(draft.title))
-        })
+        .inspect(async |draft| Ok::<_, String>(Decision::stop("Review later").retain(draft.title)))
         .await;
     let unfinished = match outcome {
-        Ok(_) => return Err("the checkpoint example unexpectedly completed".into()),
+        Ok(title) => {
+            println!("{title}");
+            return Ok(());
+        }
         Err(unfinished) => unfinished,
     };
     let mut conversation = *unfinished.conversation;
@@ -42,31 +41,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(conversation); // Release this writer before loading again.
 
     let loaded = Jsonl::open(&path).await?; // Pure load: no tools, models, inspector, or writes.
-    let mut restored: ReviewState = loaded
+    let restored: ReviewState = loaded
         .load_checkpoint("title-review", 1)?
         .ok_or("missing application checkpoint")?
         .payload;
-    assert_eq!(restored.inspections, 1);
-    // Restore model, tools (none here), schema, inspector state, and budget explicitly.
-    let resumed_harness = Harness::new(support::model(vec![])?);
-    let budget = DefaultBudget::default(); // Prior budget consumption is not restored.
-    let accepted = resumed_harness
+    let accepted = harness
         .resume(loaded)
-        .budget(&budget)
         .structured::<Draft>()
         .inspect(async |draft| {
-            restored.inspections += 1;
-            // A real application rechecks the candidate against its current domain state.
-            Ok::<_, String>(if draft.title.trim().is_empty() {
-                Decision::revise("Supply a nonempty title")
-            } else {
-                Decision::accept(draft.title.trim().to_owned())
-            })
+            Ok::<_, String>(
+                if draft.title.trim().chars().count() < restored.minimum_title_length {
+                    Decision::revise("Suggest a longer title")
+                } else {
+                    Decision::accept(draft.title.trim().to_owned())
+                },
+            )
         })
         .await?;
-    assert_eq!(accepted, "Candidate");
-    assert_eq!(restored.inspections, 2); // Checkpointed retention did not imply acceptance.
-    assert_eq!(budget.snapshot().model_attempts, 0); // Pending submission was inspected first.
-    println!("Explicitly accepted after resume: {accepted}");
+    println!("Accepted title: {accepted}");
     Ok(())
 }

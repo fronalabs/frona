@@ -1,6 +1,6 @@
 //! Application validation over shared, successful tool observations.
 use super::*;
-use frona_harness::Decision;
+use frona_harness::turn::Decision;
 
 pub(super) struct PlaybookInspection {
     pub prompts: PlaybookResolvePrompts,

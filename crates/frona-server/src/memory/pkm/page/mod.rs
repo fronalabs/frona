@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use frona_harness::{Budget, DefaultBudget};
+use frona_harness::harness::budget::{Budget, DefaultBudget};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use tracing::warn;

@@ -3,9 +3,9 @@ use crate::core::Handle;
 use crate::credential::managed::Candidate;
 use crate::inference::credential::runtime::ResolvedProvider;
 use chrono::Utc;
-use frona_harness::{
+use frona_harness::inference::{
     config::{ApiSurface, CredentialMethod, ModelGroupConfig},
-    inference::provider::{
+    provider::{
         ProviderAdmin, ProviderModelList, ProviderModelListSource, platform::ResolvedConnection,
     },
 };
@@ -753,7 +753,7 @@ mod tests {
                         handle: handle.clone(),
                         config: config.clone(),
                         credential: CandidateCredential::New {
-                            method: frona_harness::config::CredentialMethod::ApiKey,
+                            method: frona_harness::inference::config::CredentialMethod::ApiKey,
                             document:
                                 crate::credential::managed::integration::static_secret::document(
                                     key.into(),

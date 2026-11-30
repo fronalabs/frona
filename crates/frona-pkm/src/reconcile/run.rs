@@ -21,7 +21,13 @@ use crate::{
     ontology::{PrefixMap, TermKind},
     path::normalize_path,
 };
-use frona_harness::{FailureKind, Harness, Run, RunOutcome, Text};
+use frona_harness::{
+    harness::{
+        Harness,
+        report::{FailureKind, RunOutcome},
+    },
+    turn::{Text, TurnBuilder},
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, atomic::AtomicBool},
@@ -164,7 +170,7 @@ impl ReconcileLogic {
 impl<'a> ReconcileRun<'a> {
     pub async fn run<F>(&self, configure: F) -> Result<ReconcileOutput, Error>
     where
-        F: FnOnce(Run<'a, Text>) -> Run<'a, Text> + Send,
+        F: FnOnce(TurnBuilder<'a, Text>) -> TurnBuilder<'a, Text> + Send,
     {
         let path = self.input.path.as_str();
         let mut proposals = self.input.proposals.clone();

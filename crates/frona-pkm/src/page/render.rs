@@ -1,7 +1,11 @@
 use crate::model::{KnowledgeEntity, KnowledgeMemory};
 use crate::prompt::prompt_evidence;
 use frona_harness::inference::InferenceError;
-use frona_harness::{FailureKind, ManualError, ModelError, RunOutcome};
+use frona_harness::{
+    harness::report::{FailureKind, RunOutcome},
+    inference::ModelError,
+    turn::ManualError,
+};
 /// Replacement is a domain choice for an unavailable provider or empty answer.
 /// Typed execution controls (including nested provider stops), setup, compaction,
 /// and protocol failures never become a successful deterministic page.

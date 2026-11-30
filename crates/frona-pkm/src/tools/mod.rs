@@ -1,6 +1,6 @@
 use crate::{Error, model::KnowledgeEntity};
 use allowance::ResearchAllowance;
-use frona_harness::ToolOutput;
+use frona_harness::tools::ToolOutput;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -185,19 +185,20 @@ impl<T> PortableTool<T> {
     }
 }
 #[async_trait::async_trait]
-impl<T: Handler> frona_harness::Tool for PortableTool<T> {
+impl<T: Handler> frona_harness::tools::Tool for PortableTool<T> {
     fn definition(&self) -> &rig_core::completion::request::ToolDefinition {
         &self.definition
     }
     async fn call(
         &mut self,
         arguments: Value,
-        _context: &frona_harness::ToolContext<'_>,
-    ) -> frona_harness::ToolResult {
+        _context: &frona_harness::tools::ToolContext<'_>,
+    ) -> frona_harness::tools::ToolResult<frona_harness::tools::ToolOutcome> {
         self.handler
             .execute(arguments)
             .await
-            .map_err(frona_harness::ToolError::failed)
+            .map_err(frona_harness::tools::ToolError::failed)
+            .map(frona_harness::tools::ToolOutcome::Finished)
     }
 }
 

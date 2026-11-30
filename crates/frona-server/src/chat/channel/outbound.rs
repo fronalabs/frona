@@ -76,6 +76,7 @@ impl OutboundDeliveryService {
             .find_by_id(message_id)
             .await?
             .ok_or_else(|| AppError::NotFound("Message not found".into()))?;
+        let previous = message.delivery.clone();
         let Some(ref mut delivery) = message.delivery else {
             return Ok(());
         };
@@ -85,7 +86,9 @@ impl OutboundDeliveryService {
         delivery.last_error = None;
         delivery.failure_kind = None;
         delivery.next_attempt_at = Some(now);
-        self.message_repo.update(&message).await?;
+        self.message_repo
+            .update_delivery(message_id, previous, message.delivery)
+            .await?;
         Ok(())
     }
 
@@ -154,10 +157,13 @@ impl OutboundDeliveryService {
         if message.delivery.is_some() {
             return Ok(());
         }
+        let previous = None;
         message.delivery = Some(crate::chat::message::models::MessageDelivery::pending(
             Utc::now(),
         ));
-        self.message_repo.update(&message).await?;
+        self.message_repo
+            .update_delivery(message_id, previous, message.delivery)
+            .await?;
         Ok(())
     }
 
@@ -167,6 +173,7 @@ impl OutboundDeliveryService {
             .find_by_id(message_id)
             .await?
             .ok_or_else(|| AppError::NotFound("Message not found".into()))?;
+        let previous = message.delivery.clone();
         let Some(ref mut delivery) = message.delivery else {
             return Ok(());
         };
@@ -177,7 +184,9 @@ impl OutboundDeliveryService {
         delivery.next_attempt_at = None;
         delivery.last_error = None;
         delivery.failure_kind = None;
-        self.message_repo.update(&message).await?;
+        self.message_repo
+            .update_delivery(message_id, previous, message.delivery)
+            .await?;
         Ok(())
     }
 
@@ -191,6 +200,7 @@ impl OutboundDeliveryService {
             .find_by_id(message_id)
             .await?
             .ok_or_else(|| AppError::NotFound("Message not found".into()))?;
+        let previous = message.delivery.clone();
         let Some(ref mut delivery) = message.delivery else {
             return Ok(());
         };
@@ -218,7 +228,9 @@ impl OutboundDeliveryService {
             error = %err.message,
             "channel delivery segment failed",
         );
-        self.message_repo.update(&message).await?;
+        self.message_repo
+            .update_delivery(message_id, previous, message.delivery)
+            .await?;
         Ok(())
     }
 
@@ -232,6 +244,7 @@ impl OutboundDeliveryService {
             .find_by_id(message_id)
             .await?
             .ok_or_else(|| AppError::NotFound("Message not found".into()))?;
+        let previous = message.delivery.clone();
         let Some(ref mut delivery) = message.delivery else {
             return Ok(());
         };
@@ -248,7 +261,9 @@ impl OutboundDeliveryService {
                 delivery.next_attempt_at = None;
             }
         }
-        self.message_repo.update(&message).await?;
+        self.message_repo
+            .update_delivery(message_id, previous, message.delivery)
+            .await?;
         Ok(())
     }
 

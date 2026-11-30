@@ -1,8 +1,11 @@
 //! Bind an SDK harness to an agent and, optionally, a chat.
 use async_trait::async_trait;
 use frona_harness::{
-    ExecutionStop, HistoryEvent, HistoryRecord, HistoryWriteError, HistoryWritePhase,
-    HistoryWriter, Tool, ToolContext, ToolResult,
+    harness::execution::ExecutionStop,
+    persistence::{
+        HistoryEvent, HistoryRecord, HistoryWriteError, HistoryWritePhase, HistoryWriter,
+    },
+    tools::{Tool, ToolContext, ToolResult},
 };
 use futures::{FutureExt, future::BoxFuture};
 use rig_core::completion::request::ToolDefinition;
@@ -92,7 +95,7 @@ pub struct ChatRunOptions<'a> {
 }
 
 pub type AgentHarness<'a> =
-    frona_harness::Harness<'static, frona_harness::RunBinding<'a, AppError>>;
+    frona_harness::harness::Harness<'static, frona_harness::harness::RunBinding<'a, AppError>>;
 
 impl Default for ChatRunOptions<'_> {
     fn default() -> Self {
@@ -193,7 +196,9 @@ impl Harness {
             .chat_service
             .build_system_prompt(&config, &user, &agent, &[])
             .await?;
-        let sdk = frona_harness::Harness::new(frona_harness::Model::from_group(model));
+        let sdk = frona_harness::harness::Harness::new(
+            frona_harness::inference::Model::from_group(model),
+        );
         let cancellation = self.shutdown_token.child_token();
         let Some(destination) = destination else {
             return Ok(sdk.bind(user.id, None, move |run, _| async move {
@@ -281,7 +286,7 @@ impl Harness {
                 )
                 .await?;
                 let registry = Arc::new(registry);
-                let mut tools = frona_harness::ToolRegistry::default();
+                let mut tools = frona_harness::tools::ToolRegistry::default();
                 for definition in crate::inference::tool_loop::to_rig_tool_definitions(
                     registry.definitions(),
                     false,
@@ -318,9 +323,9 @@ impl Harness {
     }
 }
 
-struct ChatUsageObserver {
-    service: crate::inference::usage::UsageService,
-    context: UsageContext,
+pub(super) struct ChatUsageObserver {
+    pub(super) service: crate::inference::usage::UsageService,
+    pub(super) context: UsageContext,
 }
 #[async_trait]
 impl frona_harness::inference::observation::InferenceObserver for ChatUsageObserver {
@@ -328,7 +333,17 @@ impl frona_harness::inference::observation::InferenceObserver for ChatUsageObser
         &self,
         observation: frona_harness::inference::observation::UsageObservation<'_>,
     ) -> Result<(), frona_harness::inference::observation::ObservationError> {
-        self.service.scoped(&self.context).usage(observation).await
+        let mut context = self.context.clone();
+        if let InferenceKind::ToolTurn { turn_index, .. } = &mut context.kind
+            && let Some(index) = observation.attribution.iter().find_map(|(name, value)| {
+                (*name == "turn_index")
+                    .then(|| value.parse::<u32>().ok())
+                    .flatten()
+            })
+        {
+            *turn_index = index;
+        }
+        self.service.scoped(&context).usage(observation).await
     }
 }
 
@@ -372,7 +387,7 @@ impl HistoryWriter for FinalizingMessageHistoryWriter {
                 } => {
                     let mut message = self.0.host.message().await?;
                     message.content = self.0.text.clone();
-                    if *category == frona_harness::FailureKind::Cancelled {
+                    if *category == frona_harness::harness::report::FailureKind::Cancelled {
                         self.0.host.service.cancel_agent_message(message).await?;
                     } else {
                         self.0
@@ -407,7 +422,11 @@ impl Tool for ChatRunTool {
     fn definition(&self) -> &ToolDefinition {
         &self.definition
     }
-    async fn call(&mut self, arguments: Value, control: &ToolContext<'_>) -> ToolResult {
+    async fn call(
+        &mut self,
+        arguments: Value,
+        control: &ToolContext<'_>,
+    ) -> ToolResult<frona_harness::tools::ToolOutcome> {
         let result = crate::tool::runtime_dispatch::invoke_runtime_tool(
             &self.history,
             &self.registry,
@@ -417,7 +436,7 @@ impl Tool for ChatRunTool {
             control,
         )
         .await;
-        let with_prompt = |mut output: frona_harness::ToolOutput| {
+        let with_prompt = |mut output: frona_harness::tools::ToolOutput| {
             if let Some(prompt) = output
                 .metadata
                 .pointer("/frona_effects/system_prompt")
@@ -425,32 +444,33 @@ impl Tool for ChatRunTool {
             {
                 output
                     .content
-                    .push(frona_harness::ToolContent::text(prompt));
+                    .push(frona_harness::tools::ToolContent::text(prompt));
             }
             output
         };
         match result {
             Ok(output) => Ok(with_prompt(output)),
-            Err(frona_harness::ToolError::Feedback(output)) => {
-                Err(frona_harness::ToolError::Feedback(with_prompt(output)))
-            }
+            Err(frona_harness::tools::ToolError::Feedback(output)) => Err(
+                frona_harness::tools::ToolError::Feedback(with_prompt(output)),
+            ),
             result => result,
         }
+        .map(frona_harness::tools::ToolOutcome::Finished)
     }
 }
 struct RequireInlineContinuation;
 #[async_trait]
-impl frona_harness::ToolCallHook for RequireInlineContinuation {
+impl frona_harness::tools::ToolCallHook for RequireInlineContinuation {
     async fn decide(
         &mut self,
         _: &rig_core::completion::message::ToolCall,
-    ) -> Result<frona_harness::ToolDecision, frona_harness::ToolFailure> {
-        Ok(frona_harness::ToolDecision::Execute)
+    ) -> Result<frona_harness::tools::ToolDecision, frona_harness::tools::ToolFailure> {
+        Ok(frona_harness::tools::ToolDecision::Execute)
     }
     async fn after(
         &mut self,
         _: &rig_core::completion::message::ToolCall,
-        resolution: &frona_harness::ActionResolution,
+        resolution: &frona_harness::conversation::ActionResolution,
     ) -> Result<(), ExecutionStop> {
         let effects = crate::tool::sdk_adapter::ToolEffects::read(resolution.output())
             .map_err(|e| ExecutionStop::Stopped(e.to_string()))?;

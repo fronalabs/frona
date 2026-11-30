@@ -4,15 +4,13 @@ use crate::core::config::ModelProviderConfig;
 use crate::inference::credential::runtime::CredentialMethodDriver;
 #[cfg(test)]
 use chrono::{DateTime, Utc};
-use frona_harness::{
+use frona_harness::inference::{
     config::{ApiSurface, CredentialMethod},
-    inference::{
-        error::InferenceError,
-        protocol::http::WireClient,
-        provider::{
-            CredentialValidationError, InferenceCounter, ProviderAdmin, ProviderConnection,
-            RigProvider, platform::ResolvedConnection,
-        },
+    error::InferenceError,
+    protocol::http::WireClient,
+    provider::{
+        CredentialValidationError, InferenceCounter, ProviderAdmin, ProviderConnection,
+        RigProvider, platform::ResolvedConnection,
     },
 };
 use rig_core::{
@@ -182,9 +180,9 @@ mod tests {
     use crate::inference::credential::setup::LoginStatus;
     use crate::inference::credential::store::ProviderCredentials;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use frona_harness::{
+    use frona_harness::inference::{
         config::{InferenceConfig, OpenAiApi, ProviderModel},
-        inference::provider::ModelConfig,
+        provider::ModelConfig,
     };
     use rig_core::completion::{
         AssistantContent, Message, ToolDefinition,
@@ -577,7 +575,7 @@ mod tests {
             "fixture",
         );
         let result = group
-            .inference(frona_harness::inference::ModelRequest {
+            .inference(frona_harness::inference::GroupRequest {
                 input_token_estimate: None,
                 system_prompt: "system",
                 history: vec![Message::user("hello")],
@@ -723,7 +721,7 @@ mod tests {
                 crate::provider_fixture::invoke(
                     provider.model.clone(),
                     &model,
-                    frona_harness::ModelRequest {
+                    frona_harness::inference::ModelRequest {
                         system: ("system").into(),
                         messages: history(),
                         tools,
@@ -738,7 +736,7 @@ mod tests {
                 crate::provider_fixture::invoke(
                     provider.model.clone(),
                     &model,
-                    frona_harness::ModelRequest {
+                    frona_harness::inference::ModelRequest {
                         system: ("system").into(),
                         messages: history(),
                         tools,
@@ -756,7 +754,7 @@ mod tests {
             assert!(result.content.iter().any(|item|matches!(item,AssistantContent::ToolCall(call) if call.function.name=="lookup" && serde_json::Value::Object(call.function.arguments.clone())==json!({"ok":true}))));
         }
         assert_eq!(
-            crate::provider_fixture::invoke(provider.model.clone(), &model, frona_harness::ModelRequest { system: ("system").into(), messages: history(), tools: vec![], schema: Some(json!({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]})), max_tokens: None, temperature: None }, None).await.map(|output| output.structured.expect("validated structured output"))
+            crate::provider_fixture::invoke(provider.model.clone(), &model, frona_harness::inference::ModelRequest { system: ("system").into(), messages: history(), tools: vec![], schema: Some(json!({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]})), max_tokens: None, temperature: None }, None).await.map(|output| output.structured.expect("validated structured output"))
                 .unwrap(),
             json!({"ok":true})
         );
@@ -785,7 +783,7 @@ mod tests {
         crate::provider_fixture::invoke(
             provider.model.clone(),
             &explicit,
-            frona_harness::ModelRequest {
+            frona_harness::inference::ModelRequest {
                 system: ("system").into(),
                 messages: history(),
                 tools: vec![],
@@ -814,7 +812,7 @@ mod tests {
                     crate::provider_fixture::invoke(
                         provider.model.clone(),
                         &explicit,
-                        frona_harness::ModelRequest {
+                        frona_harness::inference::ModelRequest {
                             system: ("system").into(),
                             messages: history(),
                             tools,
@@ -832,7 +830,7 @@ mod tests {
                     crate::provider_fixture::invoke(
                         provider.model.clone(),
                         &explicit,
-                        frona_harness::ModelRequest {
+                        frona_harness::inference::ModelRequest {
                             system: ("system").into(),
                             messages: history(),
                             tools,
@@ -849,7 +847,7 @@ mod tests {
                     crate::provider_fixture::invoke(
                         provider.model.clone(),
                         &explicit,
-                        frona_harness::ModelRequest {
+                        frona_harness::inference::ModelRequest {
                             system: ("system").into(),
                             messages: history(),
                             tools: vec![],
@@ -878,7 +876,7 @@ mod tests {
             crate::provider_fixture::invoke(
                 provider.model.clone(),
                 &reserved,
-                frona_harness::ModelRequest {
+                frona_harness::inference::ModelRequest {
                     system: ("system").into(),
                     messages: history(),
                     tools: vec![],

@@ -1,6 +1,6 @@
 //! Application ranking and validation for one in-memory adjudication dialogue.
 use super::*;
-use frona_harness::Decision as InspectionDecision;
+use frona_harness::turn::Decision as InspectionDecision;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Keep the evaluated plan and original source together even when execution stops.

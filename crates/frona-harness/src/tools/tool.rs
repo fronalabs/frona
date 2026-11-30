@@ -6,7 +6,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::ToolContext;
-use crate::{ExecutionStop, ModelError, inference::InferenceError};
+use crate::{
+    harness::execution::ExecutionStop,
+    inference::{InferenceError, ModelError},
+};
 
 pub use rig_core::completion::message::ToolResultContent as ToolContent;
 
@@ -60,7 +63,25 @@ impl From<ModelError> for ToolError {
     }
 }
 
-pub type ToolResult = Result<ToolOutput, ToolError>;
+pub type ToolResult<T = ToolOutput> = Result<T, ToolError>;
+
+/// A completed model observation or a request that suspends the owning turn.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolOutcome {
+    Finished(ToolOutput),
+    PendingInput { prompt: String, request: Value },
+}
+
+impl ToolOutcome {
+    pub fn into_finished(self) -> ToolResult {
+        match self {
+            Self::Finished(output) => Ok(output),
+            Self::PendingInput { .. } => Err(ToolError::failed(
+                "external input requires a harness session",
+            )),
+        }
+    }
+}
 
 /// Typed protocol content is retained unchanged, including image fields and
 /// explicit JSON. Metadata is application-owned and is not model-facing text.
@@ -111,10 +132,79 @@ impl IntoToolOutput for ToolOutput {
     }
 }
 
+pub trait IntoToolOutcome {
+    fn into_tool_outcome(self) -> ToolResult<ToolOutcome>;
+}
+impl<T: IntoToolOutput> IntoToolOutcome for T {
+    fn into_tool_outcome(self) -> ToolResult<ToolOutcome> {
+        self.into_tool_output().map(ToolOutcome::Finished)
+    }
+}
+impl IntoToolOutcome for ToolOutcome {
+    fn into_tool_outcome(self) -> ToolResult<ToolOutcome> {
+        Ok(self)
+    }
+}
+
 /// A tool may borrow mutable application state. Invocation lends a Send future
 /// from &mut self; neither Sync nor static state is required.
 #[async_trait]
 pub trait Tool: Send {
     fn definition(&self) -> &ToolDefinition;
-    async fn call(&mut self, arguments: Value, context: &ToolContext<'_>) -> ToolResult;
+    async fn call(
+        &mut self,
+        arguments: Value,
+        context: &ToolContext<'_>,
+    ) -> ToolResult<ToolOutcome>;
+
+    /// Attach a continuation to a closure-based tool. Its inputs come from session history.
+    fn with_resume<F, Fut, O>(self, callback: F) -> impl Tool
+    where
+        Self: Sized,
+        F: FnMut(Value, Value) -> Fut + Send,
+        Fut: Future<Output = Result<O, ToolError>> + Send,
+        O: IntoToolOutput,
+    {
+        Resumable {
+            tool: self,
+            callback,
+        }
+    }
+
+    /// Handle a decision on the saved request. The original tool instance may have been dropped.
+    async fn on_resume(
+        &mut self,
+        _request: Value,
+        _answer: Value,
+        _context: &ToolContext<'_>,
+    ) -> ToolResult {
+        Err(ToolError::failed("tool does not handle external input"))
+    }
+}
+
+struct Resumable<T, F> {
+    tool: T,
+    callback: F,
+}
+#[async_trait]
+impl<T: Tool, F, Fut, O> Tool for Resumable<T, F>
+where
+    F: FnMut(Value, Value) -> Fut + Send,
+    Fut: Future<Output = Result<O, ToolError>> + Send,
+    O: IntoToolOutput,
+{
+    fn definition(&self) -> &ToolDefinition {
+        self.tool.definition()
+    }
+    async fn call(&mut self, args: Value, ctx: &ToolContext<'_>) -> ToolResult<ToolOutcome> {
+        self.tool.call(args, ctx).await
+    }
+    async fn on_resume(
+        &mut self,
+        request: Value,
+        answer: Value,
+        _: &ToolContext<'_>,
+    ) -> ToolResult {
+        (self.callback)(request, answer).await?.into_tool_output()
+    }
 }

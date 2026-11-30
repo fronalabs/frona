@@ -13,7 +13,7 @@ use crate::candidates::{
 use crate::model::{
     EntityCategory, EvidenceSource, KnowledgeMemory, PLAYBOOK_KIND_IRI, memory_bullet,
 };
-use frona_harness::{ToolError, ToolRegistry, tool};
+use frona_harness::tools::{ToolError, ToolRegistry, tool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

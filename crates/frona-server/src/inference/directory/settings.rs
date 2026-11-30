@@ -1,11 +1,9 @@
 //! Authoring-only setting schemas. Runtime serialization remains catalog-free.
 
-use frona_harness::{
+use frona_harness::inference::{
     config::{ApiSurface, CredentialMethod, ModelGroupConfig, OpenAiApi, ProviderModel},
-    inference::{
-        protocol::{parameters as wire_params, parameters::WireDialect},
-        provider::platform::ResolvedConnection,
-    },
+    protocol::{parameters as wire_params, parameters::WireDialect},
+    provider::platform::ResolvedConnection,
 };
 use frona_model_catalog::{
     ModelCatalogSnapshot,

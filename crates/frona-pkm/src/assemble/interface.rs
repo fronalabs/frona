@@ -104,7 +104,7 @@ impl<'a> Assemble<'a> {
     ) -> Result<AssembleOutput, Error>
     where
         'a: 'run,
-        F: Fn(Run<'run, Text>) -> Run<'run, Text> + Send + Sync,
+        F: Fn(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send + Sync,
     {
         self.run_with_checkpoint(input, configure, &NoCheckpoint)
             .await
@@ -121,7 +121,7 @@ impl<'a> Assemble<'a> {
     ) -> Result<AssembleOutput, Error>
     where
         'a: 'run,
-        F: Fn(Run<'run, Text>) -> Run<'run, Text> + Send + Sync,
+        F: Fn(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send + Sync,
     {
         self.check_cancelled()?;
         let AssembleInput {

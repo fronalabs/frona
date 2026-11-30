@@ -31,6 +31,7 @@ async fn pending_credential_call(state: &AppState, chat_id: &str, agent_id: &str
         success: false,
         duration_ms: 0,
         hitl: Some(Hitl {
+            request_id: None,
             prompt: "Allow access?".into(),
             url: format!("/chats/{chat_id}"),
             request: HitlRequest::Credential {

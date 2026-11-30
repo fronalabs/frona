@@ -6,7 +6,11 @@ use crate::{
     page::{PageAuthor, PageAuthorInput, PageAuthorPrompts, projection::sha256_hex},
 };
 use frona_harness::{
-    BudgetLimits, DefaultBudget, ExecutionStop, ModelOutput, UsageReport, inference::InferenceError,
+    harness::{
+        budget::{BudgetLimits, DefaultBudget},
+        execution::ExecutionStop,
+    },
+    inference::{InferenceError, ModelOutput, UsageReport},
 };
 use rig_core::completion::AssistantContent;
 use serde_json::json;

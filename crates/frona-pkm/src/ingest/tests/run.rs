@@ -3,7 +3,10 @@ use crate::{
     Error, Phase, TranscriptEvidenceKind, TranscriptEvidenceSource,
     ingest::{Ingest, IngestBatch, IngestInput, IngestPrompts},
 };
-use frona_harness::{BudgetLimits, DefaultBudget, ModelOutput};
+use frona_harness::{
+    harness::budget::{BudgetLimits, DefaultBudget},
+    inference::ModelOutput,
+};
 
 use serde_json::{Value, json};
 

@@ -4,7 +4,7 @@ use frona::credential::key_rotation::{KeyRotation, derive_key};
 use frona::credential::managed::Candidate;
 use frona::credential::vault::service::{decrypt_password, encrypt_password};
 use frona::{db::init::setup_schema, inference::provider::validation::binding};
-use frona_harness::config::CredentialMethod;
+use frona_harness::inference::config::CredentialMethod;
 
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use chrono::Utc;

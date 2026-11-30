@@ -10,7 +10,10 @@ mod submission;
 mod validation;
 
 use crate::{Error, GraphSnapshot, Phase, classify::ProposalSet, ontology::Ontology};
-use frona_harness::{Harness, Run, Text};
+use frona_harness::{
+    harness::Harness,
+    turn::{Text, TurnBuilder},
+};
 pub use output::*;
 pub use prompts::ReconcilePrompts;
 use submission::*;
@@ -62,7 +65,7 @@ impl<'a> Reconcile<'a> {
     ) -> Result<ReconcileOutput, Error>
     where
         'a: 'run,
-        F: FnOnce(Run<'run, Text>) -> Run<'run, Text> + Send,
+        F: FnOnce(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send,
     {
         let path = input.path.clone();
         let mut output = run::ReconcileRun {

@@ -16,19 +16,19 @@ use surrealdb::types::{Error as SurrealError, Kind, SurrealValue, Value};
 use crate::core::error::AppError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Handle(frona_harness::handle::Handle);
+pub struct Handle(frona_harness::inference::Handle);
 
 impl Handle {
     /// Trims + lowercases ASCII before validating.
     pub fn try_new(raw: impl AsRef<str>) -> Result<Self, AppError> {
-        frona_harness::handle::Handle::try_new(raw)
+        frona_harness::inference::Handle::try_new(raw)
             .map(Self)
             .map_err(|error| AppError::Validation(error.to_string()))
     }
 
     /// Construct a validated literal while preserving the native stored type.
     pub const fn const_validated(s: &'static str) -> Self {
-        Self(frona_harness::handle::Handle::const_validated(s))
+        Self(frona_harness::inference::Handle::const_validated(s))
     }
 
     pub fn as_str(&self) -> &str {
@@ -91,22 +91,22 @@ impl<'de> Deserialize<'de> for Handle {
 
 impl JsonSchema for Handle {
     fn schema_name() -> std::borrow::Cow<'static, str> {
-        frona_harness::handle::Handle::schema_name()
+        frona_harness::inference::Handle::schema_name()
     }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        frona_harness::handle::Handle::json_schema(generator)
+        frona_harness::inference::Handle::json_schema(generator)
     }
 }
 
-impl From<Handle> for frona_harness::handle::Handle {
+impl From<Handle> for frona_harness::inference::Handle {
     fn from(value: Handle) -> Self {
         value.0
     }
 }
 
-impl From<frona_harness::handle::Handle> for Handle {
-    fn from(value: frona_harness::handle::Handle) -> Self {
+impl From<frona_harness::inference::Handle> for Handle {
+    fn from(value: frona_harness::inference::Handle) -> Self {
         Self(value)
     }
 }

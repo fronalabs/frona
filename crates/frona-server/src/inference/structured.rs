@@ -2,7 +2,7 @@
 //!
 //! This primitive delegates provider retry/fallback and admission to ModelGroup,
 //! then decodes its result. It owns no tool/refinement loop. New application loops
-//! use `frona_harness::Harness`; signal processing retains this native-schema path.
+//! use `frona_harness::harness::Harness`; signal processing retains this native-schema path.
 
 use crate::inference::usage::{UsageContext, UsageService};
 use frona_harness::inference::{InferenceError, ModelGroup, submission::deserialize_submission};
@@ -22,7 +22,7 @@ where
         .map_err(|e| InferenceError::InferenceFailed(format!("schema_for failed: {e}")))?;
     let value = (model_group)
         .structured_inference(
-            frona_harness::inference::ModelRequest {
+            frona_harness::inference::GroupRequest {
                 input_token_estimate: None,
                 system_prompt,
                 history,

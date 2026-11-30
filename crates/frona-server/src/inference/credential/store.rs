@@ -1,4 +1,4 @@
-use frona_harness::config::CredentialMethod;
+use frona_harness::inference::config::CredentialMethod;
 use std::{collections::HashMap, sync::Arc};
 
 use chrono::{DateTime, Utc};
@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::core::Handle;
 use crate::core::error::AppError;
 use crate::credential::managed::{self, Candidate, ManagedVault};
-use frona_harness::config::AdapterId;
+use frona_harness::inference::config::AdapterId;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CredentialBinding {

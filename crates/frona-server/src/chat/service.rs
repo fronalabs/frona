@@ -401,6 +401,11 @@ impl ChatService {
                 "UPDATE type::record('message', $id) CONTENT object::extend($snapshot, {
                 id: id,
                 provider_turns: provider_turns,
+                session_turn: session_turn,
+                session_request: session_request,
+                session_state: session_state,
+                session_successor: session_successor,
+                session_position: session_position,
                 attachments: IF $is_agent {
                     array::fold($snapshot.attachments, attachments ?? [], |$all, $item|
                         IF array::any($all, |$a| $a.owner = $item.owner AND $a.path = $item.path) {
@@ -672,7 +677,7 @@ impl ChatService {
         );
         let response = model_group
             .inference_preserving_history_controlled(
-                frona_harness::inference::ModelRequest {
+                frona_harness::inference::GroupRequest {
                     input_token_estimate,
                     system_prompt: &system_prompt,
                     history: rig_history,
@@ -685,13 +690,14 @@ impl ChatService {
                 controls.execution(cancellation),
             )
             .await?;
-        let mut live =
-            frona_harness::Conversation::from_execution(controls.execution(cancellation));
+        let mut live = frona_harness::conversation::Conversation::from_execution(
+            controls.execution(cancellation),
+        );
         let actions = live
             .record_response(
-                frona_harness::ModelOutput::new(
+                frona_harness::inference::ModelOutput::new(
                     response.content.clone(),
-                    frona_harness::UsageReport::LegacyNormalized(response.usage),
+                    frona_harness::inference::UsageReport::LegacyNormalized(response.usage),
                 ),
                 vec![],
             )
@@ -703,7 +709,7 @@ impl ChatService {
                 .map_err(|error| AppError::Internal(error.to_string()))?;
             return Err(AppError::Inference(Box::new(
                 frona_harness::inference::InferenceError::Stop(
-                    frona_harness::ExecutionStop::Stopped(
+                    frona_harness::harness::execution::ExecutionStop::Stopped(
                         "unexpected tool proposal in text reply".into(),
                     ),
                 ),
@@ -1699,14 +1705,12 @@ impl ChatService {
         tool_call_id: &str,
         delivery: crate::inference::hitl::HitlDelivery,
     ) -> Result<(), AppError> {
-        let mut te = self
-            .tool_call_repo
-            .find_by_id(tool_call_id)
-            .await?
-            .ok_or_else(|| AppError::NotFound("Tool call not found".into()))?;
-        if let Some(ref mut h) = te.hitl {
-            h.delivery = Some(delivery);
-            self.tool_call_repo.update(&te).await?;
+        let mut result = self.tool_call_repo.db().query(
+            "UPDATE type::record('tool_call',$id) SET hitl.delivery=$delivery WHERE hitl IS NOT NONE RETURN VALUE meta::id(id)"
+        ).bind(("id",tool_call_id.to_owned())).bind(("delivery",delivery)).await.map_err(db_err)?;
+        let rows: Vec<String> = result.take(0).map_err(db_err)?;
+        if rows.is_empty() && self.get_tool_call(tool_call_id).await?.is_none() {
+            return Err(AppError::NotFound("Tool call not found".into()));
         }
         Ok(())
     }
@@ -2060,7 +2064,7 @@ impl ChatService {
         let frona_harness::inference::ModelResponse {
             content: contents, ..
         } = model_group
-            .inference(frona_harness::inference::ModelRequest {
+            .inference(frona_harness::inference::GroupRequest {
                 input_token_estimate: None,
                 system_prompt: &parsed.template,
                 history: vec![RigMessage::user(user_content)],

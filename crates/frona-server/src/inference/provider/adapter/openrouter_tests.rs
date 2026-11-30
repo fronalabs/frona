@@ -20,7 +20,7 @@ use crate::{
         },
     },
 };
-use frona_harness::{config::CredentialMethod, inference::provider::ProviderModelList};
+use frona_harness::inference::{config::CredentialMethod, provider::ProviderModelList};
 use serde_json::json;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,

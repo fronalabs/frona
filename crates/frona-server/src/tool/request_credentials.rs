@@ -117,6 +117,7 @@ impl RequestCredentialsTool {
         }
 
         Ok(ToolOutput::text("").with_hitl(Hitl {
+            request_id: None,
             prompt: format!("Allow access to credential matching '{query}'?\n\n{reason}"),
             url: format!("{}/chat?id={}", self.public_base_url, chat.id),
             request: HitlRequest::Credential { query, reason },

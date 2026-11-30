@@ -3,9 +3,9 @@ mod helpers;
 
 use std::sync::Arc;
 
-use frona_harness::inference::compaction::summary_message;
+use frona_harness::conversation::compaction::summary_message;
 use frona_harness::inference::{
-    ModelGroup, ModelRequest,
+    GroupRequest, ModelGroup,
     context::{estimate_message_tokens, estimate_tokens},
     error::InferenceError,
 };
@@ -92,7 +92,7 @@ async fn send(
     let usage = test_metrics_ctx();
     let context = test_usage_ctx();
     let observer = usage.scoped(&context);
-    let request = ModelRequest {
+    let request = GroupRequest {
         input_token_estimate: None,
         system_prompt: SYSTEM,
         history: history.to_vec(),
@@ -444,7 +444,7 @@ async fn streaming_rejects_oversized_input_without_sending_a_truncated_request()
     let (events, _, _) = helpers::test_event_sender().await;
     let error = group
         .stream_inference(
-            ModelRequest {
+            GroupRequest {
                 input_token_estimate: None,
                 system_prompt: SYSTEM,
                 history,
@@ -455,8 +455,10 @@ async fn streaming_rejects_oversized_input_without_sending_a_truncated_request()
                 overrides: Default::default(),
             },
             &events,
-            frona_harness::ExecutionControl::new(&frona_harness::DefaultBudget::default())
-                .with_cancellation(&tokio_util::sync::CancellationToken::new()),
+            frona_harness::harness::execution::ExecutionControl::new(
+                &frona_harness::harness::budget::DefaultBudget::default(),
+            )
+            .with_cancellation(&tokio_util::sync::CancellationToken::new()),
             &mut String::new(),
         )
         .await
@@ -599,7 +601,7 @@ async fn streaming_smaller_fallback_limits_fail_explicitly_without_losing_histor
         let (events, _, _) = helpers::test_event_sender().await;
         let error = group
             .stream_inference(
-                ModelRequest {
+                GroupRequest {
                     input_token_estimate: None,
                     system_prompt: SYSTEM,
                     history: history.clone(),
@@ -610,8 +612,10 @@ async fn streaming_smaller_fallback_limits_fail_explicitly_without_losing_histor
                     overrides: Default::default(),
                 },
                 &events,
-                frona_harness::ExecutionControl::new(&frona_harness::DefaultBudget::default())
-                    .with_cancellation(&tokio_util::sync::CancellationToken::new()),
+                frona_harness::harness::execution::ExecutionControl::new(
+                    &frona_harness::harness::budget::DefaultBudget::default(),
+                )
+                .with_cancellation(&tokio_util::sync::CancellationToken::new()),
                 &mut String::new(),
             )
             .await
@@ -657,7 +661,7 @@ async fn streaming_in_flight_cancellation_keeps_the_original_request() {
     let (events, _, _) = helpers::test_event_sender().await;
     let result = group
         .stream_inference(
-            ModelRequest {
+            GroupRequest {
                 input_token_estimate: None,
                 system_prompt: SYSTEM,
                 history: history.clone(),
@@ -668,8 +672,10 @@ async fn streaming_in_flight_cancellation_keeps_the_original_request() {
                 overrides: Default::default(),
             },
             &events,
-            frona_harness::ExecutionControl::new(&frona_harness::DefaultBudget::default())
-                .with_cancellation(&cancellation),
+            frona_harness::harness::execution::ExecutionControl::new(
+                &frona_harness::harness::budget::DefaultBudget::default(),
+            )
+            .with_cancellation(&cancellation),
             &mut String::new(),
         )
         .await
@@ -766,12 +772,12 @@ async fn canonical_truncation_preserves_signed_reasoning_for_the_same_provider_w
         .expect(1)
         .mount(&server)
         .await;
-    let model = frona_harness::Model::builder("anthropic", "fixture")
+    let model = frona_harness::inference::Model::builder("anthropic", "fixture")
         .api_key("fixture")
         .base_url(server.uri())
         .build()
         .unwrap();
-    let mut request = frona_harness::ModelRequest::new("unused");
+    let mut request = frona_harness::inference::ModelRequest::new("unused");
     request.system = SYSTEM.into();
     request.messages = retained;
     request.max_tokens = Some(100);

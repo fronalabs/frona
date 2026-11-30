@@ -1,7 +1,7 @@
 //! Run ontology-backed phases without a Frona server or database. Requires
 //! OPENAI_API_KEY and PKM_ONTOLOGY_DIR (a directory containing ontology files).
 use chrono::Utc;
-use frona_harness::{Harness, Model};
+use frona_harness::{harness::Harness, inference::Model};
 use frona_pkm::{
     GraphSnapshot,
     assemble::{Assemble, AssembleInput},

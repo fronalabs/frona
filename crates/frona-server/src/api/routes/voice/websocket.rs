@@ -337,7 +337,9 @@ async fn handle_voice_turn(
                 state.chat_service.save_updated_message(&response).await?;
                 return Err(AppError::Inference(Box::new(
                     frona_harness::inference::InferenceError::Stop(
-                        frona_harness::ExecutionStop::Stopped("server shutting down".into()),
+                        frona_harness::harness::execution::ExecutionStop::Stopped(
+                            "server shutting down".into(),
+                        ),
                     ),
                 )));
             }

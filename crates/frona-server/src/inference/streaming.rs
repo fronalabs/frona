@@ -6,11 +6,14 @@ use crate::{
 };
 use backon::Retryable;
 use frona_harness::inference::{
-    InferenceError, ModelGroup, ModelRequest, RequestOverrides,
+    GroupRequest, InferenceError, ModelGroup, RequestOverrides,
     observation::{LatencyMetrics, Observations},
     provider::{ModelConfig, RigModelAdapter, StreamToken},
 };
-use frona_harness::{ExecutionControl, ModelAdapter, ModelOutput};
+use frona_harness::{
+    harness::execution::ExecutionControl,
+    inference::{ModelAdapter, ModelOutput},
+};
 use rig_core::completion::{
     Message as RigMessage, message::UserContent, request::ToolDefinition as RigToolDefinition,
 };
@@ -29,7 +32,7 @@ use tokio::sync::mpsc;
 pub trait ModelGroupStreaming {
     async fn stream_inference(
         &self,
-        request: ModelRequest<'_>,
+        request: GroupRequest<'_>,
         events: &EventSender,
         execution: ExecutionControl<'_>,
         accumulated_text: &mut String,
@@ -39,7 +42,7 @@ pub trait ModelGroupStreaming {
 impl ModelGroupStreaming for ModelGroup {
     async fn stream_inference(
         &self,
-        request: ModelRequest<'_>,
+        request: GroupRequest<'_>,
         events: &EventSender,
         execution: ExecutionControl<'_>,
         accumulated_text: &mut String,
@@ -76,12 +79,12 @@ pub enum StreamResult {
 
 pub(crate) async fn stream_with_retry_and_fallback(
     model_group: &ModelGroup,
-    request: ModelRequest<'_>,
+    request: GroupRequest<'_>,
     event_tx: &EventSender,
     execution: ExecutionControl<'_>,
     accumulated_text: &mut String,
 ) -> Result<StreamResult, InferenceError> {
-    let ModelRequest {
+    let GroupRequest {
         overrides,
         input_token_estimate,
         system_prompt,
@@ -215,7 +218,7 @@ async fn stream_one_model(
         let attempt_start = Instant::now();
         let adapter = RigModelAdapter::new(provider.clone(), model_config.clone());
         let contents_result = execution.model_attempt(model_config, observations, || adapter.generate(
-            frona_harness::ModelRequest {
+            frona_harness::inference::ModelRequest {
                 system: system_prompt.into(),
                 messages: chat_history.to_vec(),
                 tools: tools.to_vec(),

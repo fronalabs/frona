@@ -5,7 +5,7 @@ extern crate self as frona;
 mod app_state_fixture;
 
 #[cfg(test)]
-#[path = "../../frona-harness/tests/helpers/rig.rs"]
+#[path = "../../frona-harness/tests/sdk/support/rig.rs"]
 mod rig_fixture;
 
 #[cfg(test)]

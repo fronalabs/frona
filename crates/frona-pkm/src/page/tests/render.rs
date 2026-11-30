@@ -52,7 +52,7 @@ fn author_input_includes_episode_status_and_utc_and_local_dates() {
 
 #[test]
 fn replacement_requires_every_nested_provider_failure_to_be_operational() {
-    use frona_harness::{ExecutionStop, inference::InferenceError};
+    use frona_harness::{harness::execution::ExecutionStop, inference::InferenceError};
     let failed = |source, model: &str, retry_count| InferenceError::ModelFailed {
         provider: "fixture".into(),
         model: model.into(),

@@ -53,7 +53,7 @@ mod tests {
             catalog_provider: "catalog-account".into(),
             provider_handle: crate::core::Handle::try_new("work-account").unwrap().into(),
             model_id: "fixture".into(),
-            provider: frona_harness::config::ProviderModel::from_name(provider),
+            provider: frona_harness::inference::config::ProviderModel::from_name(provider),
         };
         (snapshot, model)
     }
@@ -339,7 +339,7 @@ mod tests {
                 catalog_provider: provider.into(),
                 provider_handle: crate::core::Handle::try_new(provider).unwrap().into(),
                 model_id: "fixture".into(),
-                provider: frona_harness::config::ProviderModel::from_name(provider),
+                provider: frona_harness::inference::config::ProviderModel::from_name(provider),
             };
             let usage = Usage::new()
                 .input_tokens(Some(input))

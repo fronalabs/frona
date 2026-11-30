@@ -5,9 +5,9 @@ use crate::core::Handle;
 use crate::core::config::ModelProviderConfig;
 use crate::inference::provider::service::ProviderInspection;
 use chrono::{DateTime, Utc};
-use frona_harness::{
+use frona_harness::inference::{
     config::{AdapterId, ApiSurface, CredentialMethod},
-    inference::provider::platform::{ProviderPlatform, ResolvedConnection},
+    provider::platform::{ProviderPlatform, ResolvedConnection},
 };
 use frona_model_catalog::{
     ModelCatalogSnapshot,
@@ -703,7 +703,7 @@ mod tests {
                 handle: handle.clone(),
                 config: serde_json::from_value(descriptor.configuration_defaults).unwrap(),
                 credential: CandidateCredential::New {
-                    method: frona_harness::config::CredentialMethod::ApiKey,
+                    method: frona_harness::inference::config::CredentialMethod::ApiKey,
                     document: crate::credential::managed::integration::static_secret::document(
                         "fixture-secret".into(),
                     ),

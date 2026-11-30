@@ -1,6 +1,6 @@
 //! Gemini credential validation recognizes structured invalid-key responses.
 
-use crate::config::ModelProviderConfig;
+use crate::inference::config::ModelProviderConfig;
 use crate::inference::error::InferenceError;
 use crate::inference::provider::CredentialValidationError;
 use crate::inference::provider::ProviderAdmin;

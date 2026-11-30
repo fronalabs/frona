@@ -18,8 +18,13 @@ use frona::{
     },
 };
 use frona_harness::{
-    ActionResolution, ActionStatus, BudgetLimits, Conversation, ConversationStatus, DefaultBudget,
-    ExecutionControl, ExecutionStop, ModelOutput, ToolDispatchError, UsageReport,
+    conversation::{ActionResolution, ActionStatus, Conversation, ConversationStatus},
+    harness::{
+        budget::{BudgetLimits, DefaultBudget},
+        execution::{ExecutionControl, ExecutionStop},
+    },
+    inference::{ModelOutput, UsageReport},
+    tools::ToolDispatchError,
 };
 use rig_core::completion::{
     AssistantContent, Message,
@@ -164,6 +169,7 @@ impl AgentTool for Probe {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(match self.kind {
             "hitl" => ToolOutput::text("").with_hitl(Hitl {
+                request_id: None,
                 prompt: "Region?".into(),
                 url: String::new(),
                 request: HitlRequest::Question {
@@ -216,7 +222,7 @@ async fn record(
     conversation: &mut Conversation,
     names: &[&str],
     registry: &AgentToolRegistry,
-) -> Vec<frona_harness::PendingAction> {
+) -> Vec<frona_harness::conversation::PendingAction> {
     let definitions = registry
         .definitions()
         .iter()
@@ -663,7 +669,7 @@ async fn rejection_cancelled_during_required_writes_retains_evidence_and_stops()
             tool_calls: Some(0),
             ..Default::default()
         });
-        let mut dispatcher = RuntimeToolDispatcher::new(history.clone(), &registry, &ctx)
+        let dispatcher = RuntimeToolDispatcher::new(history.clone(), &registry, &ctx)
             .await
             .unwrap();
         let error = dispatcher
@@ -723,7 +729,7 @@ async fn rejection_cancelled_during_required_writes_retains_evidence_and_stops()
 
 #[tokio::test]
 async fn stale_and_foreign_proposals_never_write_canonical_rows_or_invoke_tools() {
-    use frona_harness::ConversationError;
+    use frona_harness::conversation::ConversationError;
 
     for foreign in [false, true] {
         let (fixture, ctx, message) = setup().await;
@@ -747,7 +753,9 @@ async fn stale_and_foreign_proposals_never_write_canonical_rows_or_invoke_tools(
             conversation
                 .resolve(
                     &action,
-                    ActionResolution::Result(frona_harness::ToolOutput::text("already resolved")),
+                    ActionResolution::Result(frona_harness::tools::ToolOutput::text(
+                        "already resolved",
+                    )),
                 )
                 .await
                 .unwrap();

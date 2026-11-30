@@ -1,6 +1,9 @@
+use frona_harness::turn::dispatch;
 use frona_harness::{
-    Decision, Harness, Model, ModelOutput, ModelRequest, Progress, RunOutcome, ToolContext,
-    ToolDecision, ToolRegistry, UsageReport, tool, workspace_read_tools,
+    harness::{Harness, progress::Progress, report::RunOutcome},
+    inference::{Model, ModelOutput, ModelRequest, UsageReport},
+    tools::{ToolContext, ToolDecision, ToolRegistry, tool, workspace_read_tools},
+    turn::Decision,
 };
 use frona_standalone_consumer::{Answer as Arguments, ApplicationClient};
 use rig_core::completion::{
@@ -41,19 +44,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rig_core::completion::Message::assistant("old answer ".repeat(100)),
         rig_core::completion::Message::user("active request"),
     ];
-    let view = frona_harness::HistoryView::new(&history);
+    let view = frona_harness::conversation::HistoryView::new(&history);
     let plan = view
         .plan(
             "",
             &[],
-            frona_harness::CompactionLimits {
+            frona_harness::conversation::CompactionLimits {
                 available_input_tokens: 200,
                 target_input_tokens: 50,
             },
         )?
         .expect("older history can be summarized");
     let compacted = plan.finish("old facts", Some("frozen context"))?;
-    let view = frona_harness::HistoryView::from_compacted(&history, &compacted)?;
+    let view = frona_harness::conversation::HistoryView::from_compacted(&history, &compacted)?;
     assert_eq!(view.original_positions(), [2]);
     assert_eq!(view.messages().last(), history.last());
     assert_eq!(view.originals(), history.as_slice());
@@ -65,30 +68,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(memory.finish().await?, "application response");
     assert!(matches!(
         memory.conversation().history().last().map(|r| &r.event),
-        Some(frona_harness::HistoryEvent::Finished { .. })
+        Some(frona_harness::persistence::HistoryEvent::Finished { .. })
     ));
     assert!(memory.conversation().history_failure().is_none());
     // Pure JSONL reconstruction works in this separate application with no
     // SurrealDB feature, credentials, storage backend, or runtime restoration.
-    let encoded = frona_harness::encode_jsonl(memory.conversation().history())?;
-    let replayed = frona_harness::decode_jsonl(&encoded).await?;
+    let encoded = frona_harness::persistence::encode_jsonl(memory.conversation().history())?;
+    let replayed = frona_harness::persistence::decode_jsonl(&encoded).await?;
     assert_eq!(
         replayed.replay.conversation.messages(),
         memory.conversation().messages()
     );
     assert_eq!(
         replayed.replay.conversation.status(),
-        frona_harness::ConversationStatus::Finished
+        frona_harness::conversation::ConversationStatus::Finished
     );
     assert!(replayed.incomplete_tail.is_none());
     assert_eq!(
-        frona_harness::encode_jsonl(replayed.replay.conversation.history())?,
+        frona_harness::persistence::encode_jsonl(replayed.replay.conversation.history())?,
         encoded
     );
 
     let run = harness.run("observed standalone call");
     let report = run.report();
-    let mut progress = run.subscribe();
+    let mut progress = run.subscribe_progress();
     let (result, updates) = tokio::join!(async { run.await }, async {
         let mut updates = Vec::new();
         while let Some(update) = progress.recv().await {
@@ -162,7 +165,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let run = harness
         .run("Refine the evidence")
         .structured::<Arguments>()
-        .compaction(frona_harness::CompactionConfig {
+        .compaction(frona_harness::conversation::CompactionConfig {
             context_window: 1200,
             max_output_tokens: Some(32),
             ..Default::default()
@@ -194,8 +197,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap()
         .call(json!({"value": "hello"}), &ToolContext::default())
         .await?;
-    assert!(!result.content.is_empty());
-    let mut interrupted = frona_harness::Conversation::new("recover this");
+    assert!(!result.into_finished()?.content.is_empty());
+    let mut interrupted = frona_harness::conversation::Conversation::new("recover this");
     let action = interrupted
         .record_response(
             ModelOutput::new(
@@ -211,24 +214,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .actions
         .remove(0);
     interrupted.start(&action).await?;
-    let bytes = frona_harness::encode_jsonl(interrupted.history())?;
-    let mut restored = frona_harness::decode_jsonl(&bytes)
+    let bytes = frona_harness::persistence::encode_jsonl(interrupted.history())?;
+    let mut restored = frona_harness::persistence::decode_jsonl(&bytes)
         .await?
         .replay
         .conversation;
-    let budget = frona_harness::DefaultBudget::default();
+    let budget = frona_harness::harness::budget::DefaultBudget::default();
     assert!(
-        restored
-            .recover_tools(&mut tools, frona_harness::ExecutionControl::new(&budget))
-            .await?
-            .actions
-            .is_empty()
+        dispatch::recover_tools(
+            &mut restored,
+            &mut tools,
+            frona_harness::harness::execution::ExecutionControl::new(&budget)
+        )
+        .await?
+        .actions
+        .is_empty()
     );
     assert_eq!(restored.responses()[0].actions()[0].invocation_ordinal(), 2);
     assert_eq!(budget.snapshot().tool_calls, 1);
     #[cfg(feature = "jsonl")]
     {
-        use frona_harness::{Conversation, Jsonl};
+        use frona_harness::{conversation::Conversation, persistence::jsonl::Jsonl};
         use rig_core::completion::message::UserContent;
         let dir = tempfile::tempdir()?;
         let resumed_path = dir.path().join("fluent.jsonl");
@@ -274,7 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         writable.finish().await?;
         assert!(matches!(
             writable.load_checkpoint::<Vec<String>>("consumer-loop", 1),
-            Err(frona_harness::CheckpointLoadError::Stale { .. })
+            Err(frona_harness::persistence::CheckpointLoadError::Stale { .. })
         ));
         writable
             .save_checkpoint(

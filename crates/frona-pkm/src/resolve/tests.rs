@@ -10,7 +10,7 @@ use crate::{
     resolve::{IdentityResolution, Resolve, ResolveInput},
 };
 use chrono::Utc;
-use frona_harness::{BudgetLimits, DefaultBudget};
+use frona_harness::harness::budget::{BudgetLimits, DefaultBudget};
 
 use serde_json::{Value, json};
 

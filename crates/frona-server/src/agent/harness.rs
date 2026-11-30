@@ -228,10 +228,10 @@ impl Harness {
         let paused = matches!(&outcome, Ok(AgentLoopOutcome { inference: InferenceResponse::ExternalToolPending { .. }, .. }));
         let state = match self.finalize(message_id, user_id, outcome).await {
             Ok(()) => {
-                if matches!(state, frona_harness::RunOutcome::Completed) && cancel_token.is_cancelled()
+                if matches!(state, frona_harness::harness::report::RunOutcome::Completed) && cancel_token.is_cancelled()
                 {
-                    frona_harness::RunOutcome::Incomplete {
-                        kind: frona_harness::FailureKind::Cancelled,
+                    frona_harness::harness::report::RunOutcome::Incomplete {
+                        kind: frona_harness::harness::report::FailureKind::Cancelled,
                         message: "cancelled during final response persistence".into(),
                     }
                 } else {
@@ -240,8 +240,8 @@ impl Harness {
             }
             Err(error) => {
                 tracing::warn!(message_id, error = %error, "required response persistence failed");
-                frona_harness::RunOutcome::Incomplete {
-                    kind: frona_harness::FailureKind::Storage,
+                frona_harness::harness::report::RunOutcome::Incomplete {
+                    kind: frona_harness::harness::report::FailureKind::Storage,
                     message: error.to_string(),
                 }
             }

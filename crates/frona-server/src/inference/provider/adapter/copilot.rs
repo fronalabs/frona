@@ -4,16 +4,13 @@ use crate::core::config::ModelProviderConfig;
 use crate::credential::managed::integration::copilot::CopilotIntegration;
 use crate::inference::credential::runtime::CredentialMethodDriver;
 use chrono::{DateTime, Utc};
-use frona_harness::{
+use frona_harness::inference::{
     config::{ApiSurface, CredentialMethod},
-    inference::{
-        error::InferenceError,
-        protocol::http::WireClient,
-        provider::{
-            CredentialValidationError, InferenceCounter, ModelConfig, ModelListError,
-            ModelProvider, ProviderAdmin, ProviderConnection, RigProvider,
-            platform::ResolvedConnection,
-        },
+    error::InferenceError,
+    protocol::http::WireClient,
+    provider::{
+        CredentialValidationError, InferenceCounter, ModelConfig, ModelListError, ModelProvider,
+        ProviderAdmin, ProviderConnection, RigProvider, platform::ResolvedConnection,
     },
 };
 use rig_core::providers::copilot;
@@ -231,9 +228,9 @@ mod tests {
         chat::broadcast::BroadcastService, core::Handle, credential::managed::Candidate,
         inference::config::ModelRegistryConfig,
     };
-    use frona_harness::{
+    use frona_harness::inference::{
         config::{InferenceConfig, ModelGroupConfig},
-        inference::provider::ProviderModelList,
+        provider::ProviderModelList,
     };
     use rig_core::completion::AssistantContent;
     use rig_core::completion::{Message, ToolDefinition};
@@ -354,7 +351,10 @@ mod tests {
     #[tokio::test]
     async fn supplied_token_structured_results_keep_native_evidence_on_both_routes() {
         use frona_harness::inference::{observation::Observations, provider::RigModelAdapter};
-        use frona_harness::{DefaultBudget, ExecutionControl, ModelAdapter, ModelRequest};
+        use frona_harness::{
+            harness::{budget::DefaultBudget, execution::ExecutionControl},
+            inference::{ModelAdapter, ModelRequest},
+        };
         let server = MockServer::start().await;
         Mock::given(method("GET")).and(path("/exchange"))
             .and(header("authorization", "token fixture-github-token"))
@@ -507,7 +507,7 @@ mod tests {
                     crate::provider_fixture::invoke(
                         provider.model.clone(),
                         &model,
-                        frona_harness::ModelRequest {
+                        frona_harness::inference::ModelRequest {
                             system: ("system").into(),
                             messages: tool_history(),
                             tools,
@@ -522,7 +522,7 @@ mod tests {
                     crate::provider_fixture::invoke(
                         provider.model.clone(),
                         &model,
-                        frona_harness::ModelRequest {
+                        frona_harness::inference::ModelRequest {
                             system: ("system").into(),
                             messages: tool_history(),
                             tools,
@@ -539,7 +539,7 @@ mod tests {
                 assert_eq!(output.usage.observed().unwrap().output_tokens, Some(3));
                 assert!(output.content.iter().any(|content|matches!(content,AssistantContent::ToolCall(call) if call.function.name=="lookup" && serde_json::Value::Object(call.function.arguments.clone())==json!({"ok":true}))));
             }
-            assert_eq!(crate::provider_fixture::invoke(provider.model.clone(), &model, frona_harness::ModelRequest { system: ("system").into(), messages: vec![Message::user("hello")], tools: vec![], schema: Some(json!({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]})), max_tokens: None, temperature: None }, None).await.map(|output| output.structured.expect("validated structured output")).unwrap(),json!({"ok":true}));
+            assert_eq!(crate::provider_fixture::invoke(provider.model.clone(), &model, frona_harness::inference::ModelRequest { system: ("system").into(), messages: vec![Message::user("hello")], tools: vec![], schema: Some(json!({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]})), max_tokens: None, temperature: None }, None).await.map(|output| output.structured.expect("validated structured output")).unwrap(),json!({"ok":true}));
         }
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 6);

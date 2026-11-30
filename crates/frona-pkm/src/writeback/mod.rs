@@ -12,7 +12,10 @@ use crate::{
     model::{Disposition, KnowledgeMemory},
 };
 pub use diff::writeback_diff;
-use frona_harness::{Harness, Run, Text};
+use frona_harness::{
+    harness::Harness,
+    turn::{Text, TurnBuilder},
+};
 pub use output::PageEditMemoryOp;
 pub use prompts::WritebackPrompts;
 use std::collections::HashSet;
@@ -51,7 +54,7 @@ impl<'a> Writeback<'a> {
     ) -> Result<Vec<PageEditMemoryOp>, Error>
     where
         'a: 'run,
-        F: FnOnce(Run<'run, Text>) -> Run<'run, Text> + Send,
+        F: FnOnce(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send,
     {
         let diff = writeback_diff(&input.head, &input.incoming);
         if diff.trim().is_empty() {
@@ -86,8 +89,8 @@ impl<'a> Writeback<'a> {
             .map_err(|incomplete| {
                 if matches!(
                     incomplete.report.outcome,
-                    Some(frona_harness::RunOutcome::Incomplete {
-                        kind: frona_harness::FailureKind::Cancelled,
+                    Some(frona_harness::harness::report::RunOutcome::Incomplete {
+                        kind: frona_harness::harness::report::FailureKind::Cancelled,
                         ..
                     })
                 ) {

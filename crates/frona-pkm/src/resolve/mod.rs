@@ -15,7 +15,10 @@ pub use evidence::{
     IdentityMatch, IdentityResolution, identity_matches, pair_change_requires_judgment,
     resolution_identity_fingerprint, resolution_pair_fingerprint, resolution_pair_key,
 };
-use frona_harness::{Harness, Run, Text};
+use frona_harness::{
+    harness::Harness,
+    turn::{Text, TurnBuilder},
+};
 pub use prompts::ResolvePrompts;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -107,7 +110,7 @@ impl<'a> Resolve<'a> {
     ) -> Result<ResolveOutput, Error>
     where
         'a: 'run,
-        F: FnOnce(Run<'run, Text>) -> Run<'run, Text> + Send,
+        F: FnOnce(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send,
     {
         let ResolveInput {
             path,

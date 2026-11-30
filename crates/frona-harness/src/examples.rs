@@ -5,13 +5,13 @@
 //! as Cargo examples rather than standalone doctests.
 //!
 //! Scripted examples use the shared [support](#support) module and need no provider
-//! credentials. The `rig` example uses `OPENAI_API_KEY`; `jsonl` needs
+//! credentials. The `rig` example uses `OPENAI_API_KEY`; `jsonl` and `session_jsonl` need
 //! `--features jsonl`.
 
 //!
 //! ## basic
 //!
-//! Minimal text and typed runs. No session, store, events, identities, or tools to set up.
+//! Run text and typed requests, then send two messages in one chat session.
 //!
 //! ```rust,ignore
 #![doc = include_str!("../examples/basic.rs")]
@@ -47,7 +47,7 @@
 //!
 //! ## progress
 //!
-//! Optional observation and a spawned owned operation. The final result is authoritative.
+//! Display streamed text while a run produces its final answer.
 //!
 //! ```rust,ignore
 #![doc = include_str!("../examples/progress.rs")]
@@ -56,7 +56,7 @@
 //!
 //! ## refinement
 //!
-//! Borrow mutable inspector state; accept a different type or return unfinished retention.
+//! Revise an empty title and accept the normalized title.
 //!
 //! ```rust,ignore
 #![doc = include_str!("../examples/refinement.rs")]
@@ -69,6 +69,51 @@
 //!
 //! ```rust,ignore
 #![doc = include_str!("../examples/rig.rs")]
+//! ```
+
+//!
+//! ## steering
+//!
+//! Send a correction immediately and queue a message for later.
+//!
+//! ```rust,ignore
+#![doc = include_str!("../examples/steering.rs")]
+//! ```
+
+//!
+//! ## session_jsonl
+//!
+//! Reopen a saved chat and continue the conversation.
+//!
+//! ```rust,ignore
+#![doc = include_str!("../examples/session_jsonl.rs")]
+//! ```
+
+//!
+//! ## approval
+//!
+//! Pause a turn for approval and handle the saved request when the host answers.
+//!
+//! ```rust,ignore
+#![doc = include_str!("../examples/approval.rs")]
+//! ```
+
+//!
+//! ## background_tools
+//!
+//! Register ordinary tools and let the model collect or cancel a background build.
+//!
+//! ```rust,ignore
+#![doc = include_str!("../examples/background_tools.rs")]
+//! ```
+
+//!
+//! ## session_host
+//!
+//! Select turn policy, handle a local command and observe admissions through a hook.
+//!
+//! ```rust,ignore
+#![doc = include_str!("../examples/session_host.rs")]
 //! ```
 
 //!
@@ -93,7 +138,7 @@
 //! ## support
 //!
 //! A deterministic application-owned client, used only by these examples.
-//! Replace `model(...)` with `Model::builder(...)` to use a built-in provider.
+//! See the [rig example](#rig) for a provider-backed model.
 //!
 //! ```rust,ignore
 #![doc = include_str!("../examples/support/mod.rs")]

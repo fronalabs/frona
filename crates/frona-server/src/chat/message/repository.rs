@@ -8,6 +8,12 @@ use super::models::Message;
 
 #[async_trait]
 pub trait MessageRepository: Repository<Message> {
+    async fn update_delivery(
+        &self,
+        id: &str,
+        previous: Option<super::models::MessageDelivery>,
+        delivery: Option<super::models::MessageDelivery>,
+    ) -> Result<(), AppError>;
     async fn find_by_chat_id(&self, chat_id: &str) -> Result<Vec<Message>, AppError>;
     async fn find_by_chat_id_after(
         &self,

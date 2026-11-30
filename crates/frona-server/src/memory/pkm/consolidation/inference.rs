@@ -55,12 +55,17 @@ impl ConsolidationInference {
     }
 
     /// Build a portable phase harness while retaining server provider resolution.
-    pub fn harness(&self) -> frona_harness::Harness<'static> {
-        frona_harness::Harness::new(frona_harness::Model::from_group(self.model_group.clone()))
+    pub fn harness(&self) -> frona_harness::harness::Harness<'static> {
+        frona_harness::harness::Harness::new(frona_harness::inference::Model::from_group(
+            self.model_group.clone(),
+        ))
     }
 
     /// Attach host usage attribution and cancellation to a phase-owned run.
-    pub fn configure<'a, T>(&'a self, run: frona_harness::Run<'a, T>) -> frona_harness::Run<'a, T> {
+    pub fn configure<'a, T>(
+        &'a self,
+        run: frona_harness::turn::TurnBuilder<'a, T>,
+    ) -> frona_harness::turn::TurnBuilder<'a, T> {
         run.observer(self.harness.usage_service.scoped(&self.usage))
             .cancellation(self.cancel_token.clone())
     }
@@ -99,12 +104,12 @@ mod tests {
     };
     use chrono::Utc;
     use frona_harness::{
-        Decision, Handle,
-        config::{ProviderModel, RetryConfig},
         inference::{
-            InferenceError, ModelConfig, Usage,
+            Handle, InferenceError, ModelConfig, Usage,
+            config::{ProviderModel, RetryConfig},
             provider::{ModelProvider, ModelRequestSettings, group::ModelGroup},
         },
+        turn::Decision,
     };
     use frona_text::prompt::PromptTemplate;
     use rig_core::completion::{
@@ -167,9 +172,9 @@ mod tests {
                         .unwrap()
                         .pop_front()
                         .expect("unexpected model call");
-                    crate::rig_fixture::reply(frona_harness::ModelOutput::new(
+                    crate::rig_fixture::reply(frona_harness::inference::ModelOutput::new(
                         content,
-                        frona_harness::UsageReport::Reported(
+                        frona_harness::inference::UsageReport::Reported(
                             Usage::new()
                                 .input_tokens(Some(10))
                                 .output_tokens(Some(5))

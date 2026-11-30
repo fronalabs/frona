@@ -12,6 +12,9 @@ use crate::inference::tool_call::ToolStatus;
 #[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
 #[surreal(crate = "surrealdb::types")]
 pub struct Hitl {
+    #[serde(default)]
+    #[surreal(default)]
+    pub request_id: Option<String>,
     pub prompt: String,
     /// Web frontend fallback URL — channels that can't render the affordance
     /// natively post this so the user can resolve via web.
@@ -248,6 +251,7 @@ mod tests {
     #[test]
     fn hitl_struct_with_response_and_delivery_round_trip() {
         let h = Hitl {
+            request_id: None,
             prompt: "Pick a region?".into(),
             url: "https://app/chats/abc".into(),
             request: HitlRequest::Question {

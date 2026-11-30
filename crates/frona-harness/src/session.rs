@@ -1,1123 +1,840 @@
-//! Configured runs and caller-driven execution over the shared SDK core.
-
-use std::{future::IntoFuture, marker::PhantomData, num::NonZeroUsize, pin::Pin};
-
-use rig_core::completion::{
-    message::{ToolResultContent, UserContent},
-    request::ToolDefinition,
+//! Reusable, session-bound hooks, history and execution resources.
+pub(crate) mod history;
+pub use history::{
+    ArchivedToolCall, ArchivedTranscript, CallBinding, DeliveryMode, PreparedContext,
+    SavedExternalRequest, SavedTurn, SessionHistory, SessionHistoryError, TurnState,
 };
-use schemars::JsonSchema;
-use serde::de::DeserializeOwned;
+mod approval;
+mod driver;
+mod host;
+mod tools;
+use crate::{
+    conversation::Conversation,
+    harness::hooks::{HarnessHook, HookFailure, Hooks},
+    inference::Model,
+    persistence::SessionHistoryReader,
+    tools::ToolRegistry,
+};
+pub use host::{PreparedInput, PreparedTurn, TurnHost, TurnPreparation};
+use std::sync::Arc;
+use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
-
-use crate::inference::{observation::Observations, provider::StreamToken};
-
-use super::{
-    ActionResolution, Budget, Conversation, ConversationError, DefaultBudget, ExecutionControl,
-    ExecutionStop, Incomplete, Model, ModelError, ModelRequest, PendingAction, PendingActionView,
-    Progress, ProgressReceiver, RefinementStage, ReportHandle, ResponseActions, RunOutcome,
-    Submission, SubmissionError, ToolCallHook, ToolDecision, ToolDispatchError, ToolOutput,
-    ToolRegistrationError, ToolRegistry, progress::ProgressOwner, report::RunRecorder,
-    submission_tool, tools::CallbackHook,
-};
-
-/// Reusable model configuration. Each run starts fresh conversation and budget
-/// state; explicitly supply a shared budget when work should share an allowance.
-pub struct Harness<'a, Binding = ()> {
-    pub(super) model: Model<'a>,
-    pub(super) binding: Binding,
-}
-
-impl<'a> Harness<'a> {
-    pub fn new(model: Model<'a>) -> Self {
-        Self { model, binding: () }
-    }
-
-    /// The run shares the prepared model without borrowing this harness. Its
-    /// lifetime is constrained only by the model and dependencies added to it.
-    pub fn run<'run>(&self, input: impl Into<String>) -> Run<'run, Text>
-    where
-        'a: 'run,
-    {
-        self.configured(Conversation::new(input), false)
-    }
-
-    /// Configure explicit continuation of owned memory or loaded JSONL history.
-    /// No recovery, file mutation, or provider/tool work happens until execution.
-    pub fn resume<'run>(&self, history: impl Into<Conversation>) -> Run<'run, Text>
-    where
-        'a: 'run,
-    {
-        self.configured(history.into(), true)
-    }
-
-    fn configured<'run>(&self, conversation: Conversation, resume_pending: bool) -> Run<'run, Text>
-    where
-        'a: 'run,
-    {
-        let instructions = conversation
-            .saved_configuration()
-            .map(|(instructions, _)| instructions.to_owned())
-            .unwrap_or_default();
-        let recorder = RunRecorder::new();
-        let progress = ProgressOwner::default();
-        let conversation = conversation
-            .with_report(recorder.0.clone())
-            .with_progress(progress.publisher());
-        Run {
-            core: SessionCore {
-                model: self.model.clone(),
-                conversation,
-                recorder,
-                progress,
-                tools: ToolRegistry::default(),
-                budget: Box::new(DefaultBudget::default()),
-                cancellation: CancellationToken::new(),
-                instructions,
-                submission: None,
-                setup_error: None,
-                tool_hooks: Vec::new(),
-                start_hooks: Vec::new(),
-                run_guards: Vec::new(),
-                max_concurrent_tool_calls: self.model.tool_concurrency(),
-                compaction: self.model.compaction_config(),
-                compaction_configured: false,
-                observer: None,
-                exploration_turns: None,
-                submission_attempts: None,
-                model_responses: None,
-                resume_pending,
-                resume_response: false,
-            },
-            mode: PhantomData,
-        }
-    }
-}
-
-pub struct Text;
-pub struct Structured<T>(PhantomData<fn() -> T>);
-
-/// Configuration does not execute work. Registration errors are retained and
-/// reported by the first execution operation, before any provider/tool effect.
-/// Owned runs can outlive their harness, but borrowed dependencies cannot escape:
-///
-/// ```compile_fail
-/// use frona_harness::{Harness, Model, ManualSession};
-/// fn escape_model<'a>(model: Model<'a>) -> ManualSession<'static> {
-///     Harness::new(model).run("input").manual()
-/// }
-/// ```
-///
-/// ```compile_fail
-/// use frona_harness::{Harness, Model, ManualSession, DefaultBudget};
-/// fn escape_budget(model: Model<'static>, budget: &DefaultBudget) -> ManualSession<'static> {
-///     Harness::new(model).run("input").budget(budget).manual()
-/// }
-/// ```
-///
-/// ```compile_fail
-/// use frona_harness::{Harness, Model, ManualSession, tool};
-/// fn escape_tool(model: Model<'static>, value: &str) -> ManualSession<'static> {
-///     Harness::new(model).run("input")
-///         .tool(tool("borrowed", "Borrowed output", move |_: String| async move { Ok(value) }).unwrap())
-///         .manual()
-/// }
-/// ```
-pub struct Run<'a, Mode = Text> {
-    pub(super) core: SessionCore<'a>,
-    mode: PhantomData<fn() -> Mode>,
-}
-
-impl<'a, Mode> Run<'a, Mode> {
-    /// Attach the required history writer before execution. The conversation
-    /// owns it; every durable transition awaits the same commit contract.
-    pub fn history_writer(mut self, writer: impl super::HistoryWriter + 'static) -> Self {
-        if self.core.setup_error.is_none() {
-            self.core.setup_error = self
-                .core
-                .conversation
-                .attach_history(Box::new(writer))
-                .err()
-                .map(Into::into);
-        }
-        self
-    }
-
-    /// Attach a freshly created file writer. Instructions and mode remain
-    /// configurable until execution writes Opened. Errors use the normal outcome.
-    #[cfg(feature = "jsonl")]
-    pub fn jsonl(mut self, writer: super::JsonlWriter) -> Self {
-        if self.core.setup_error.is_none() {
-            self.core.setup_error = self
-                .core
-                .conversation
-                .attach_jsonl(writer)
-                .err()
-                .map(ManualError::HistorySetup);
-        }
-        self
-    }
-
-    pub fn compaction(mut self, config: super::CompactionConfig) -> Self {
-        self.core.compaction = config;
-        self.core.compaction_configured = true;
-        self
-    }
-    /// Disable summary calls while retaining context-overflow checks.
-    pub fn disable_compaction(mut self) -> Self {
-        self.core.compaction.enabled = false;
-        self
-    }
-
-    /// Subscribe without starting work. Each receiver buffers 64 notifications.
-    pub fn subscribe(&self) -> ProgressReceiver {
-        self.subscribe_with_capacity(NonZeroUsize::new(64).unwrap())
-    }
-
-    /// An independent bounded buffer. Tokio rounds capacity up to a power of two.
-    /// A lagging receiver observes `Progress::Missed`; it never blocks execution.
-    pub fn subscribe_with_capacity(&self, capacity: NonZeroUsize) -> ProgressReceiver {
-        self.core.progress.subscribe(capacity)
-    }
-
-    /// An independent read-only handle; this neither borrows nor starts the run.
-    pub fn report(&self) -> ReportHandle {
-        self.core.recorder.0.clone()
-    }
-
-    /// Optional telemetry for both ordinary calls and compaction. Observer errors
-    /// are logged; they never become required-storage or execution failures.
-    pub fn observer(
-        mut self,
-        observer: impl crate::inference::observation::InferenceObserver + 'a,
-    ) -> Self {
-        self.core.observer = Some(Box::new(observer));
-        self
-    }
-
-    /// Offer application tools for at most this many response batches containing
-    /// ordinary tool proposals. Submission-only responses and compaction do not
-    /// consume this phase. This is not a budget: later submission requests still
-    /// need ordinary shared admission. Restored runs configure a fresh phase.
-    pub fn exploration_turns(mut self, turns: usize) -> Self {
-        self.core.exploration_turns = Some(turns);
-        self
-    }
-
-    /// Bound ordinary model responses in this run, including tool-only responses.
-    /// Provider retries/fallbacks and compaction do not consume this local policy;
-    /// every actual call still requires shared budget admission. The last response
-    /// may finish normally, but a further request stops incomplete before compaction
-    /// or provider work. Each run/resume starts with a fresh counter.
-    pub fn model_responses(mut self, maximum: usize) -> Self {
-        self.core.model_responses = Some(ResponseLimit {
-            maximum,
-            remaining: maximum,
-        });
-        self
-    }
-
-    /// Bound tool calls per response. Defaults to available CPUs clamped to
-    /// 2–8. One restores sequential execution; mutable instances remain serial.
-    pub fn max_concurrent_tool_calls(mut self, maximum: NonZeroUsize) -> Self {
-        self.core.max_concurrent_tool_calls = maximum;
-        self
-    }
-
-    pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
-        self.core.instructions = instructions.into();
-        self
-    }
-    pub fn tool<M>(mut self, tool: impl super::IntoTool<M, Tool: 'a>) -> Self {
-        if self.core.setup_error.is_none() {
-            self.core.setup_error = self.core.tools.register(tool).err().map(Into::into);
-        }
-        self
-    }
-    pub fn tools(mut self, tools: ToolRegistry<'a>) -> Self {
-        if self.core.setup_error.is_none() {
-            self.core.setup_error = self.core.tools.extend(tools).err().map(Into::into);
-        }
-        self
-    }
-    /// Apply limits with a fresh budget for this run.
-    pub fn budget_limits(self, limits: super::BudgetLimits) -> Self {
-        self.budget(DefaultBudget::new(limits))
-    }
-
-    /// Pass a budget, its shared clone/Arc, or a reference to a borrowed policy.
-    pub fn budget(mut self, budget: impl Budget + 'a) -> Self {
-        self.core.budget = Box::new(budget);
-        self
-    }
-    pub fn cancellation(mut self, cancellation: CancellationToken) -> Self {
-        self.core.cancellation = cancellation;
-        self
-    }
-    /// Register a hook for each execution scope. Hooks run in registration order
-    /// when automatic execution is first polled, a manual session is opened, or
-    /// a storage-stopped session starts a fresh scope with `into_memory`.
-    /// Each returned guard is dropped on completion, terminal failure, or drop.
-    pub fn on_start<G: Send + 'a>(
-        mut self,
-        mut hook: impl FnMut(CancellationToken) -> G + Send + 'a,
-    ) -> Self {
-        self.core
-            .start_hooks
-            .push(Box::new(move |token| Box::new(hook(token))));
-        self
-    }
-
-    /// Append a callback that inspects an owned snapshot before each eligible tool invocation.
-    /// Editing the snapshot cannot change canonical arguments. The callback may
-    /// borrow application references; for mutable captures lending across await,
-    /// use `tool_call_hook` with a ToolCallHook implementation.
-    pub fn before_tool<F, Fut, E>(self, hook: F) -> Self
-    where
-        F: FnMut(rig_core::completion::message::ToolCall) -> Fut + Send + 'a,
-        Fut: std::future::Future<Output = Result<ToolDecision, E>> + Send,
-        E: std::fmt::Debug,
-    {
-        self.tool_call_hook(CallbackHook(hook))
-    }
-
-    /// Append a hook for automatic execution, manual execution, and recovery.
-    /// Decisions run in registration order until a hook rejects, stops, or fails.
-    /// After a durable invocation result, after-hooks run in the same order until one stops.
-    pub fn tool_call_hook(mut self, hook: impl ToolCallHook + 'a) -> Self {
-        self.core.tool_hooks.push(Box::new(hook));
-        self
-    }
-    pub fn structured<T: JsonSchema>(mut self) -> Run<'a, Structured<T>> {
-        self.core.submission = Some(submission_tool::<T>());
-        Run {
-            core: self.core,
-            mode: PhantomData,
-        }
-    }
-    pub fn manual(mut self) -> ManualSession<'a, Mode> {
-        self.core.start_scope();
-        ManualSession {
-            core: self.core,
-            mode: PhantomData,
-        }
-    }
-}
-
-impl<T> Run<'_, Structured<T>> {
-    /// Bound response attempts in this structured conversation. Missing, malformed,
-    /// mixed and valid submissions each count once per response. Only tool-only
-    /// exploration while application tools are offered is excluded, as is compaction.
-    /// The last allowed response can still be accepted; a subsequent model call stops
-    /// incomplete. Provider retries/fallbacks remain independently budgeted attempts.
-    /// This policy starts fresh on each run/resume and is not persisted.
-    pub fn submission_attempts(mut self, maximum: usize) -> Self {
-        self.core.submission_attempts = Some(ResponseLimit {
-            maximum,
-            remaining: maximum,
-        });
-        self
-    }
-}
-
-struct ResponseLimit {
-    maximum: usize,
-    remaining: usize,
-}
+use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
-pub enum ManualError {
+pub enum SessionError {
     #[error(transparent)]
-    Resume(#[from] ResumeError),
-    #[cfg(feature = "jsonl")]
+    ToolRegistration(#[from] crate::tools::ToolRegistrationError),
     #[error(transparent)]
-    HistorySetup(super::JsonlError),
+    History(#[from] SessionHistoryError),
     #[error(transparent)]
-    Compaction(#[from] super::CompactionError),
+    Hook(#[from] HookFailure),
     #[error(transparent)]
-    Setup(#[from] ToolRegistrationError),
+    Conversation(#[from] crate::conversation::ConversationError),
     #[error(transparent)]
-    Conversation(ConversationError),
-    #[error(transparent)]
-    Submission(SubmissionError),
-    #[error(transparent)]
-    Dispatch(ToolDispatchError),
-    #[error(transparent)]
-    Model(#[from] ModelError),
-    #[error(transparent)]
-    Stop(#[from] ExecutionStop),
-    #[error("cannot replay history to {model}: {reason}")]
-    Incompatible { model: String, reason: &'static str },
-    #[error("application abandoned refinement: {0}")]
-    Abandoned(String),
-    #[error("application inspector failed: {0}")]
-    Inspector(String),
-    #[error("application tool hook failed: {0}")]
-    ToolHook(String),
-    #[error("submission budget exhausted after {maximum} response attempts")]
-    SubmissionAttemptsExhausted { maximum: usize },
-    #[error("model response limit exhausted after {maximum} responses")]
-    ModelResponsesExhausted { maximum: usize },
-    #[error("the current response has no final text")]
-    NoText,
+    Budget(#[from] crate::harness::budget::BudgetRefusal),
+    #[error("session execution cancelled")]
+    Cancelled,
+    #[error("session execution interrupted: {0}")]
+    Interrupted(String),
+    #[error("a session hook cannot wait for or modify its own session")]
+    ReentrantHook,
+    #[error("turn conflict: {0}")]
+    Conflict(String),
+    #[error("external input denied: {0}")]
+    Denied(String),
+    #[error("turn not found: {0}")]
+    UnknownTurn(String),
 }
-
-impl From<ConversationError> for ManualError {
-    fn from(error: ConversationError) -> Self {
-        match error {
-            ConversationError::Storage(failure) => {
-                Self::Stop(ExecutionStop::Storage(Box::new((*failure).clone())))
-            }
-            error => Self::Conversation(error),
+pub struct SessionBuilder {
+    tool_concurrency: std::num::NonZeroUsize,
+    model: Model<'static>,
+    host: Option<Arc<dyn TurnHost>>,
+    hooks: Vec<Box<dyn HarnessHook>>,
+    tools: ToolRegistry<'static>,
+    registration_error: Option<crate::tools::ToolRegistrationError>,
+}
+impl SessionBuilder {
+    pub(crate) fn new(model: Model<'static>) -> Self {
+        Self {
+            tool_concurrency: model.tool_concurrency(),
+            model,
+            host: None,
+            hooks: Vec::new(),
+            tools: ToolRegistry::default(),
+            registration_error: None,
         }
     }
-}
-impl From<SubmissionError> for ManualError {
-    fn from(error: SubmissionError) -> Self {
-        match error {
-            SubmissionError::Conversation(error @ ConversationError::Storage(_)) => error.into(),
-            error => Self::Submission(error),
+
+    pub fn host(mut self, host: impl TurnHost + 'static) -> Self {
+        self.host = Some(Arc::new(host));
+        self
+    }
+    pub fn hook(mut self, hook: impl HarnessHook + 'static) -> Self {
+        self.hooks.push(Box::new(hook));
+        self
+    }
+    /// Append hooks in registration order.
+    pub fn hooks(mut self, hooks: Vec<Box<dyn HarnessHook>>) -> Self {
+        self.hooks.extend(hooks);
+        self
+    }
+    pub fn max_concurrent_tool_calls(mut self, limit: std::num::NonZeroUsize) -> Self {
+        self.tool_concurrency = limit;
+        self
+    }
+    /// Append a tool. Registration errors surface when the session is started or opened.
+    pub fn tool<M>(mut self, tool: impl crate::tools::IntoTool<M, Tool: 'static>) -> Self {
+        if self.registration_error.is_none() {
+            self.registration_error = self.tools.register(tool).err();
         }
+        self
     }
-}
-impl From<ToolDispatchError> for ManualError {
-    fn from(error: ToolDispatchError) -> Self {
-        match error {
-            ToolDispatchError::Conversation(error @ ConversationError::Storage(_)) => error.into(),
-            ToolDispatchError::ToolHook(error) => Self::ToolHook(error),
-            ToolDispatchError::Stop(stop @ ExecutionStop::Storage(_)) => Self::Stop(stop),
-            error => Self::Dispatch(error),
+    /// Append a registry, rejecting duplicate tool names.
+    pub fn tools(mut self, tools: ToolRegistry<'static>) -> Self {
+        if self.registration_error.is_none() {
+            self.registration_error = self.tools.extend(tools).err();
         }
+        self
     }
-}
-
-/// Call selection changes the next request only, never history or allowance.
-#[derive(Debug, Clone, Copy, Default)]
-pub enum ToolSelection {
-    #[default]
-    All,
-    None,
-}
-
-/// A manual driver owns the same configured core used by automatic drivers.
-/// Model calls expose every action before any application tool can execute.
-///
-/// ```compile_fail,E0382
-/// use frona_harness::{ManualSession, PendingAction};
-/// async fn twice(session: &mut ManualSession<'_>, action: PendingAction) {
-///     let _ = session.execute(action).await;
-///     let _ = session.execute(action).await;
-/// }
-/// ```
-pub struct ManualSession<'a, Mode = Text> {
-    pub(super) core: SessionCore<'a>,
-    mode: PhantomData<fn() -> Mode>,
-}
-
-impl<'a, Mode> ManualSession<'a, Mode> {
-    pub(super) fn cancellation_token(&self) -> CancellationToken {
-        self.core.cancellation.clone()
+    pub async fn start(self) -> Result<Session, SessionError> {
+        let session = self.build(SessionHistory::empty(Uuid::now_v7())).await?;
+        session
+            .inner
+            .state
+            .lock()
+            .await
+            .conversation
+            .as_mut()
+            .expect("fresh session")
+            .ensure_history()
+            .await?;
+        Ok(session)
     }
-
-    pub(super) async fn incomplete<A>(
+    /// Load history without attaching the reader as a hook. Call [`Session::resume`] to run pending work.
+    pub async fn open_from(
+        self,
+        mut reader: impl SessionHistoryReader,
+    ) -> Result<Session, SessionError> {
+        self.build(reader.load().await?).await
+    }
+    /// Load history and attach the adapter for subsequent writes. Call [`Session::resume`] to run pending work.
+    pub async fn open<S: SessionHistoryReader + HarnessHook + 'static>(
         mut self,
-        reason: ManualError,
-        retained: Option<A>,
-    ) -> Incomplete<A> {
-        let reason = self.core.fail(reason).await;
-        let report = Box::new(self.core.recorder.0.snapshot());
-        Incomplete {
-            reason,
-            retained,
-            report,
-            conversation: Box::new(self.core.conversation),
+        mut adapter: S,
+    ) -> Result<Session, SessionError> {
+        let history = adapter.load().await?;
+        self.hooks.insert(0, Box::new(adapter));
+        self.build(history).await
+    }
+    async fn build(self, history: SessionHistory) -> Result<Session, SessionError> {
+        if let Some(error) = self.registration_error {
+            return Err(error.into());
         }
-    }
-
-    /// Detach a storage-stopped session explicitly, preserving live borrowed
-    /// dependencies. The old report remains final; this creates a fresh scope.
-    pub fn into_memory(mut self) -> Result<Self, ManualError> {
-        self.core.conversation = self.core.conversation.into_memory()?;
-        self.core.close_scope();
-        self.core.recorder = RunRecorder::new();
-        self.core.progress = ProgressOwner::default();
-        self.core.conversation = self
-            .core
-            .conversation
-            .with_report(self.core.recorder.0.clone())
-            .with_progress(self.core.progress.publisher());
-        self.core.start_scope();
-        Ok(self)
-    }
-
-    pub async fn adopt_pending_write(&mut self) -> Result<(), ManualError> {
-        let result = self.core.conversation.adopt_pending_write().await;
-        self.core.result(result).await
-    }
-
-    pub fn discard_pending_write(&mut self) -> Result<(), ManualError> {
-        Ok(self.core.conversation.discard_pending_write()?)
-    }
-
-    pub fn report(&self) -> ReportHandle {
-        self.core.recorder.0.clone()
-    }
-
-    /// Observe this session without driving it. Subscribing after termination
-    /// returns a closed receiver; earlier notifications are not replayed.
-    pub fn subscribe(&self) -> ProgressReceiver {
-        self.subscribe_with_capacity(NonZeroUsize::new(64).unwrap())
-    }
-
-    pub fn subscribe_with_capacity(&self, capacity: NonZeroUsize) -> ProgressReceiver {
-        self.core.progress.subscribe(capacity)
-    }
-
-    pub(super) fn refinement_progress(&self, stage: RefinementStage) {
-        if let Some(response) = self.core.conversation.responses().len().checked_sub(1) {
-            self.core
-                .progress
-                .publisher()
-                .emit(|| Progress::Refinement { response, stage });
-        }
-    }
-
-    pub fn conversation(&self) -> &Conversation {
-        &self.core.conversation
-    }
-    pub fn action(&self, action: &PendingAction) -> Result<PendingActionView<'_>, ManualError> {
-        Ok(self.core.conversation.action(action)?)
-    }
-    /// Recover ownership of unresolved actions after a precondition error or a
-    /// discarded handle. Reissued handles still validate authoritative state.
-    pub fn pending_actions(&self) -> Result<ResponseActions, ManualError> {
-        Ok(self.core.conversation.pending_actions()?)
-    }
-    pub fn call_model(&mut self) -> ModelCall<'_, 'a> {
-        let model = self.core.model.clone();
-        ModelCall {
-            core: &mut self.core,
-            model,
-            tools: ToolSelection::All,
-        }
-    }
-    pub async fn execute(
-        &mut self,
-        action: PendingAction,
-    ) -> Result<ActionResolution, ManualError> {
-        self.core.execute(action).await
-    }
-    /// Execute sibling ordinary calls using this run's concurrency limit.
-    pub async fn execute_tools(
-        &mut self,
-        actions: &[PendingAction],
-    ) -> Result<Vec<ActionResolution>, ManualError> {
-        // Keep the dispatcher's borrowed tool handles out of the verifier's future
-        // type so callers can spawn a run when their verifier is Send.
-        let batch: futures::future::BoxFuture<'_, _> = Box::pin(self.core.execute_tools(actions));
-        batch.await
-    }
-
-    pub async fn reject(
-        &mut self,
-        action: PendingAction,
-        feedback: impl Into<String>,
-    ) -> Result<ActionResolution, ManualError> {
-        self.core.check_active().await?;
-        let feedback = feedback.into();
-        if self.core.conversation.action(&action)?.kind == super::ActionKind::Submission {
-            // A text-only run can still receive an unoffered submit call. It
-            // must remain explicitly rejectable without enabling acceptance.
-            let result = self
-                .core
-                .conversation
-                .revise_submission(&action, feedback.clone())
-                .await;
-            self.core.result(result).await?;
-            Ok(ActionResolution::Rejected(ToolOutput::text(feedback)))
-        } else {
-            let result = self
-                .core
-                .conversation
-                .reject_tool(&action, ToolOutput::text(feedback))
-                .await;
-            self.core.result(result).await
-        }
-    }
-    /// Add caller feedback only when no proposal requires a paired result.
-    pub async fn feedback(&mut self, feedback: impl Into<String>) -> Result<(), ManualError> {
-        self.core.check_active().await?;
-        let result = self
-            .core
-            .conversation
-            .push_user(vec![UserContent::text(feedback)])
-            .await;
-        self.core.result(result).await
-    }
-    pub async fn stop(&mut self, reason: impl Into<String>) -> ManualError {
-        self.core
-            .fail(ExecutionStop::Stopped(reason.into()).into())
-            .await
-    }
-}
-
-impl<T: DeserializeOwned + JsonSchema> ManualSession<'_, Structured<T>> {
-    /// Decoding may pair repair feedback; Ready still requires explicit resolve.
-    pub async fn submission(
-        &mut self,
-        action: &PendingAction,
-    ) -> Result<Submission<T>, ManualError> {
-        self.core.check_active().await?;
-        match self.core.conversation.submission(action).await {
-            Err(error @ SubmissionError::Schema(_)) => Err(self.core.fail(error.into()).await),
-            result => {
-                let submission = self.core.result(result).await?;
-                self.refinement_progress(match &submission {
-                    Submission::Ready(_) => RefinementStage::Ready,
-                    Submission::Repaired { .. } => RefinementStage::Repaired,
-                });
-                Ok(submission)
-            }
-        }
-    }
-    pub async fn revise(
-        &mut self,
-        action: PendingAction,
-        feedback: impl Into<String>,
-    ) -> Result<(), ManualError> {
-        self.core.check_active().await?;
-        let result = self
-            .core
-            .conversation
-            .revise_submission(&action, feedback)
-            .await;
-        self.core.result(result).await?;
-        self.refinement_progress(RefinementStage::Revised);
-        Ok(())
-    }
-    pub async fn accept<A>(
-        &mut self,
-        action: PendingAction,
-        accepted: A,
-    ) -> Result<A, ManualError> {
-        self.complete_submission(action, accepted, super::SubmissionCompletion::Application)
-            .await
-    }
-
-    pub(super) async fn complete_submission<A>(
-        &mut self,
-        action: PendingAction,
-        accepted: A,
-        kind: super::SubmissionCompletion,
-    ) -> Result<A, ManualError> {
-        self.core.check_active().await?;
-        let result = self
-            .core
-            .conversation
-            .accept_submission_with_kind(&action, accepted, kind)
-            .await;
-        let accepted = self.core.result(result).await?;
-        self.core.check_completion().await?;
-        self.core.recorder.0.finish(RunOutcome::Completed);
-        self.refinement_progress(RefinementStage::Accepted);
-        self.core.close_scope();
-        Ok(accepted)
-    }
-    pub async fn repair_missing_submission(&mut self) -> Result<(), ManualError> {
-        self.core.check_active().await?;
-        let result = self.core.conversation.repair_missing_submission().await;
-        self.core.result(result).await?;
-        self.refinement_progress(RefinementStage::MissingSubmission);
-        Ok(())
-    }
-}
-
-impl ManualSession<'_, Text> {
-    pub async fn finish(&mut self) -> Result<String, ManualError> {
-        self.core.check_active().await?;
-        self.core.conversation.require_ready()?;
-        let text = self
-            .core
-            .conversation
-            .final_text()
-            .ok_or(ManualError::NoText)?;
-        let result = self
-            .core
-            .conversation
-            .finish_with_kind(super::HistoryCompletion::Text {
-                response: self.core.conversation.responses().len() - 1,
-            })
-            .await;
-        self.core.result(result).await?;
-        self.core.check_completion().await?;
-        self.core.recorder.0.finish(RunOutcome::Completed);
-        self.core.close_scope();
-        Ok(text)
-    }
-}
-
-/// Awaiting this builder makes one explicit model invocation, with shared
-/// admission and compaction. Resumed manual sessions must recover first.
-pub struct ModelCall<'s, 'a> {
-    core: &'s mut SessionCore<'a>,
-    model: Model<'s>,
-    tools: ToolSelection,
-}
-
-impl<'s> ModelCall<'s, '_> {
-    pub fn model(mut self, model: &Model<'s>) -> Self {
-        self.model = model.clone();
-        self
-    }
-    pub fn application_tools(mut self, selection: ToolSelection) -> Self {
-        self.tools = selection;
-        self
-    }
-}
-
-impl<'s> IntoFuture for ModelCall<'s, '_> {
-    type Output = Result<ResponseActions, ManualError>;
-    type IntoFuture = Pin<Box<dyn std::future::Future<Output = Self::Output> + Send + 's>>;
-    fn into_future(self) -> Self::IntoFuture {
-        Box::pin(async move { self.core.call_model(&self.model, self.tools).await })
-    }
-}
-
-type StartHook<'a> = Box<dyn FnMut(CancellationToken) -> Box<dyn Send + 'a> + Send + 'a>;
-
-pub(super) struct SessionCore<'a> {
-    start_hooks: Vec<StartHook<'a>>,
-    run_guards: Vec<Box<dyn Send + 'a>>,
-    model: Model<'a>,
-    conversation: Conversation,
-    recorder: RunRecorder,
-    progress: ProgressOwner,
-    tools: ToolRegistry<'a>,
-    budget: Box<dyn Budget + 'a>,
-    cancellation: CancellationToken,
-    instructions: String,
-    submission: Option<ToolDefinition>,
-    setup_error: Option<ManualError>,
-    tool_hooks: Vec<Box<dyn ToolCallHook + 'a>>,
-    max_concurrent_tool_calls: NonZeroUsize,
-    compaction: super::CompactionConfig,
-    compaction_configured: bool,
-    observer: Option<Box<dyn crate::inference::observation::InferenceObserver + 'a>>,
-    exploration_turns: Option<usize>,
-    submission_attempts: Option<ResponseLimit>,
-    model_responses: Option<ResponseLimit>,
-    resume_pending: bool,
-    resume_response: bool,
-}
-
-fn hook_refs<'a>(hooks: &'a mut [Box<dyn ToolCallHook + '_>]) -> Vec<&'a mut dyn ToolCallHook> {
-    hooks
-        .iter_mut()
-        .map(|hook| &mut **hook as &mut dyn ToolCallHook)
-        .collect()
-}
-
-impl SessionCore<'_> {
-    fn start_scope(&mut self) {
-        self.run_guards.extend(
-            self.start_hooks
-                .iter_mut()
-                .map(|hook| hook(self.cancellation.clone())),
-        );
-    }
-
-    fn close_scope(&mut self) {
-        self.progress.close();
-        self.run_guards.clear();
-    }
-
-    async fn result<T, E: Into<ManualError>>(
-        &mut self,
-        result: Result<T, E>,
-    ) -> Result<T, ManualError> {
-        match result {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                let error = error.into();
-                Err(
-                    if matches!(error, ManualError::Stop(ExecutionStop::Storage(_))) {
-                        self.fail(error).await
-                    } else {
-                        error
-                    },
-                )
-            }
-        }
-    }
-
-    async fn fail(&mut self, error: ManualError) -> ManualError {
-        if self.resume_pending {
-            // Preparation may still own a read-only JSONL source. Do not invent
-            // an acknowledged in-memory Stopped record for that source.
-            self.conversation.mark_stopped();
-            self.recorder.incomplete(&error);
-            self.close_scope();
-            return error;
-        }
-        self.conversation
-            .configure_history(&self.instructions, self.submission.as_ref());
-        let error = match self
-            .conversation
-            .stop_with_reason(super::report::failure_kind(&error), error.to_string())
-            .await
-        {
-            Err(ConversationError::Storage(failure)) => {
-                ManualError::Stop(ExecutionStop::Storage(Box::new((*failure).clone())))
-            }
-            _ => error,
-        };
-        self.conversation.mark_stopped();
-        self.recorder.incomplete(&error);
-        self.close_scope();
-        error
-    }
-
-    async fn check_completion(&mut self) -> Result<(), ManualError> {
-        // A writer can observe/cause cancellation while committing.
-        // Keep the completed durable evidence, but never return live success
-        // after cancellation. Failed writes have already returned as storage stops.
-        if self.cancellation.is_cancelled() {
-            return Err(self
-                .fail(
-                    ExecutionStop::Cancelled("execution cancelled during completion".into()).into(),
-                )
-                .await);
-        }
-        Ok(())
-    }
-
-    async fn check_active(&mut self) -> Result<(), ManualError> {
-        if self.resume_pending {
-            return Err(ResumeError::PreparationRequired.into());
-        }
-        self.conversation
-            .configure_history(&self.instructions, self.submission.as_ref());
-        if let Some(failure) = self.conversation.history_failure() {
-            return Err(ExecutionStop::Storage(Box::new(failure.clone())).into());
-        }
-        if let Some(error) = self.setup_error.take() {
-            return Err(self.fail(error).await);
-        }
-        if self.cancellation.is_cancelled() {
-            return Err(self
-                .fail(ExecutionStop::Cancelled("execution cancelled".into()).into())
-                .await);
-        }
-        if self.conversation.status() != super::ConversationStatus::Active {
-            return Err(ConversationError::Terminal.into());
-        }
-        let result = self.conversation.ensure_history().await;
-        self.result(result).await
-    }
-
-    fn model_request(&self, selection: ToolSelection) -> ModelRequest {
-        let mut tools: Vec<_> = match selection {
-            ToolSelection::All => self.tools.definitions().cloned().collect(),
-            ToolSelection::None => Vec::new(),
-        };
-        if let Some(submission) = &self.submission {
-            tools.push(submission.clone());
-        }
-        ModelRequest {
-            system: self.instructions.clone(),
-            messages: Vec::new(),
-            tools,
-            schema: None,
-            max_tokens: None,
-            temperature: None,
-        }
-    }
-
-    async fn call_model(
-        &mut self,
-        model: &Model<'_>,
-        selection: ToolSelection,
-    ) -> Result<ResponseActions, ManualError> {
-        self.check_active().await?;
-        self.conversation.require_ready()?;
-        if let Some(limit) = &self.submission_attempts
-            && limit.remaining == 0
-        {
-            return Err(self
-                .fail(ManualError::SubmissionAttemptsExhausted {
-                    maximum: limit.maximum,
-                })
-                .await);
-        }
-        if let Some(limit) = &self.model_responses
-            && limit.remaining == 0
-        {
-            return Err(self
-                .fail(ManualError::ModelResponsesExhausted {
-                    maximum: limit.maximum,
-                })
-                .await);
-        }
-        let positions = self.conversation.model_view()?.original_positions();
-        self.check_compatibility(model, &positions)?;
-        let selection = if self.exploration_turns == Some(0) {
-            ToolSelection::None
-        } else {
-            selection
-        };
-        let mut request = self.model_request(selection);
-        let application_tools_offered =
-            matches!(selection, ToolSelection::All) && !self.tools.is_empty();
-        let tools = request.tools.clone();
-        // Reject unsupported main requests before a summary can consume budget
-        // or commit a different view. Invocation repeats the same preflight.
-        let publisher = self.progress.publisher();
-        model.validate_request(&request, Self::streams_tokens(model, &publisher, true))?;
-        let (messages, input, max_tokens) = self.prepare_model_view(model, &tools).await?;
-        request.messages = messages;
-        request.max_tokens = max_tokens;
-        let result = Self::invoke(
-            model,
-            request,
-            self.execution(&input),
-            self.progress.publisher(),
-            true,
-            self.observations(),
-        )
-        .await;
-        let output = match result {
-            Ok(output) => output,
-            Err(error @ ModelError::Unsupported { .. }) => return Err(error.into()),
-            Err(ModelError::Provider(error)) => {
-                let error = match error.into_execution_stop() {
-                    Ok(stop) => stop.into(),
-                    Err(error) => ModelError::Provider(error).into(),
-                };
-                return Err(self.fail(error).await);
-            }
-            Err(error) => {
-                return Err(self.fail(error.into()).await);
-            }
-        };
-        let result = self
-            .conversation
-            .record_response_from(output.output, tools, Some(output.origin))
-            .await;
-        let actions = self.result(result).await?;
-        if let Some(limit) = &mut self.model_responses {
-            limit.remaining = limit.remaining.saturating_sub(1);
-        }
-        let has_tool = actions.actions.iter().any(|action| {
-            self.conversation
-                .action(action)
-                .is_ok_and(|view| view.kind == super::ActionKind::Tool)
-        });
-        let has_submission = actions.actions.iter().any(|action| {
-            self.conversation
-                .action(action)
-                .is_ok_and(|view| view.kind == super::ActionKind::Submission)
-        });
-        if (has_submission || !(application_tools_offered && has_tool))
-            && let Some(limit) = &mut self.submission_attempts
-        {
-            limit.remaining = limit.remaining.saturating_sub(1);
-        }
-        if application_tools_offered
-            && has_tool
-            && let Some(turns) = &mut self.exploration_turns
-        {
-            *turns = turns.saturating_sub(1);
-        }
-        Ok(actions)
-    }
-
-    fn observations(&self) -> Observations<'_> {
-        self.observer
-            .as_deref()
-            .map(Observations::new)
-            .unwrap_or_default()
-    }
-
-    fn execution<'s>(&'s self, input: &'s super::RequestInput) -> ExecutionControl<'s> {
-        ExecutionControl::new(&*self.budget)
-            .with_cancellation(&self.cancellation)
-            .with_report(&self.recorder.0)
-            .with_input(input)
-    }
-
-    fn streams_tokens(
-        model: &Model<'_>,
-        publisher: &super::progress::ProgressPublisher,
-        stream: bool,
-    ) -> bool {
-        stream && publisher.has_subscribers() && model.capabilities().streaming
-    }
-
-    async fn invoke(
-        model: &Model<'_>,
-        request: ModelRequest,
-        execution: ExecutionControl<'_>,
-        publisher: super::progress::ProgressPublisher,
-        stream: bool,
-        observations: Observations<'_>,
-    ) -> Result<super::model::InvocationOutput, ModelError> {
-        if Self::streams_tokens(model, &publisher, stream) {
-            // Drive both futures here: borrowed adapters need no spawned task,
-            // and an undrained public receiver cannot backpressure this channel.
-            const TOKEN_BUFFER: usize = 16;
-            let (tokens, mut receiver) = tokio::sync::mpsc::channel(TOKEN_BUFFER);
-            let invocation =
-                model.invoke_with_origin(request, Some(tokens), observations, execution);
-            tokio::pin!(invocation);
-            let emit = |token| {
-                publisher.emit(|| match token {
-                    StreamToken::Text(text) => Progress::Text {
-                        model: model.config().as_str(),
-                        text,
-                    },
-                    StreamToken::Reasoning(text) => Progress::Reasoning {
-                        model: model.config().as_str(),
-                        text,
-                    },
-                })
-            };
-            let mut open = true;
-            let result = loop {
-                tokio::select! {
-                    biased;
-                    result = &mut invocation => break result,
-                    token = receiver.recv(), if open => match token {
-                        Some(token) => emit(token),
-                        None => open = false,
-                    },
-                }
-            };
-            receiver.close();
-            // A custom adapter may retain cloned senders after returning. Never
-            // wait for them, or let post-return producers extend this drain.
-            for _ in 0..TOKEN_BUFFER {
-                match receiver.try_recv() {
-                    Ok(token) => emit(token),
-                    Err(_) => break,
-                }
-            }
-            result
-        } else {
-            model
-                .invoke_with_origin(request, None, observations, execution)
-                .await
-        }
-    }
-
-    async fn execute_tools(
-        &mut self,
-        actions: &[PendingAction],
-    ) -> Result<Vec<ActionResolution>, ManualError> {
-        self.check_active().await?;
-        let execution = ExecutionControl::new(&*self.budget)
-            .with_cancellation(&self.cancellation)
-            .with_report(&self.recorder.0);
-        match self
-            .conversation
-            .execute_tools_with_hooks(
-                actions,
-                &mut self.tools,
-                execution,
-                self.max_concurrent_tool_calls,
-                &mut hook_refs(&mut self.tool_hooks),
+        let id = history.conversation_id;
+        let mut conversation = history
+            .restore()
+            .await?
+            .map(|r| r.conversation)
+            .unwrap_or_else(|| Conversation::empty_with_id(id));
+        let recover = history.turns.iter().any(|t| {
+            matches!(
+                t.state,
+                crate::session::TurnState::Active
+                    | crate::session::TurnState::Queued
+                    | crate::session::TurnState::Suspended { .. }
             )
-            .await
-        {
-            Err(ToolDispatchError::Stop(stop)) => Err(self.fail(stop.into()).await),
-            Err(error @ ToolDispatchError::ToolHook(_)) => Err(self.fail(error.into()).await),
-            result => self.result(result).await,
-        }
-    }
-
-    async fn execute(&mut self, action: PendingAction) -> Result<ActionResolution, ManualError> {
-        self.check_active().await?;
-        // Admission belongs to dispatch, after asynchronous policy has finished.
-        let execution = ExecutionControl::new(&*self.budget)
-            .with_cancellation(&self.cancellation)
-            .with_report(&self.recorder.0);
-        match self
-            .conversation
-            .execute_tool_with_hooks(
-                &action,
-                &mut self.tools,
-                execution,
-                &mut hook_refs(&mut self.tool_hooks),
-            )
-            .await
-        {
-            Err(ToolDispatchError::Stop(stop)) => Err(self.fail(stop.into()).await),
-            Err(error @ ToolDispatchError::ToolHook(_)) => Err(self.fail(error.into()).await),
-            result => self.result(result).await,
-        }
-    }
-
-    fn check_compatibility(
-        &self,
-        model: &Model<'_>,
-        positions: &[usize],
-    ) -> Result<(), ManualError> {
-        let target = model.config().as_str();
-        let incompatible = |reason| ManualError::Incompatible {
-            model: target.clone(),
-            reason,
-        };
-        let has_tool_history = self
-            .conversation
-            .responses()
-            .iter()
-            .any(|r| positions.contains(&r.message_position()) && !r.actions().is_empty());
-        if has_tool_history && !model.capabilities().tools {
-            return Err(incompatible("destination does not support tool exchanges"));
-        }
-        for record in self
-            .conversation
-            .responses()
-            .iter()
-            .filter(|r| positions.contains(&r.message_position()))
-        {
-            if record.origin() == Some(target.as_str()) {
-                continue;
-            }
-            if !record
-                .output()
-                .content
+        }) || conversation.pending_count() > 0
+            || history
+                .external_requests
                 .iter()
-                .all(super::model::portable_assistant_content)
+                .any(|r| r.decision.is_some() && r.result.is_none() && !r.revoked);
+        let history = history::SessionSnapshot::new(history);
+        let hooks = Hooks::for_session(self.hooks, history.clone());
+        conversation.bind_hooks(hooks.clone(), None);
+        let limit = self.tool_concurrency;
+        let progress = crate::harness::progress::ProgressOwner::default();
+        let conversation = conversation.with_progress(progress.publisher());
+        Ok(Session {
+            inner: Arc::new(SessionInner {
+                id,
+                progress,
+                closed: CancellationToken::new(),
+                host: self.host,
+                model: self.model,
+                tools: Arc::new(Mutex::new(self.tools)),
+                executions: crate::tools::ToolExecutions::new(limit),
+                history,
+                hooks,
+                state: Mutex::new(DriverState {
+                    conversation: Some(conversation),
+                    active: None,
+                    failure: None,
+                    recover,
+                }),
+                changed: watch::channel(0).0,
+            }),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Session {
+    inner: Arc<SessionInner>,
+}
+struct SessionInner {
+    closed: CancellationToken,
+    progress: crate::harness::progress::ProgressOwner,
+    host: Option<Arc<dyn TurnHost>>,
+    id: Uuid,
+    model: Model<'static>,
+    tools: Arc<Mutex<ToolRegistry<'static>>>,
+    executions: crate::tools::ToolExecutions,
+    history: history::SessionSnapshot,
+    hooks: Hooks,
+    state: Mutex<DriverState>,
+    changed: watch::Sender<u64>,
+}
+struct DriverState {
+    conversation: Option<Conversation>,
+    active: Option<Controls>,
+    failure: Option<String>,
+    recover: bool,
+}
+#[derive(Clone)]
+struct Controls {
+    waits: Arc<std::sync::Mutex<Vec<(String, crate::harness::report::ActionPosition)>>>,
+    turn: String,
+    publication: Arc<Mutex<()>>,
+    steer: CancellationToken,
+    stop: CancellationToken,
+}
+
+impl Session {
+    fn check_hook(&self) -> Result<(), SessionError> {
+        if self.inner.closed.is_cancelled() {
+            return Err(SessionError::Interrupted("session disposed".into()));
+        }
+        if crate::harness::hooks::inside_session_hook(self.id()) {
+            Err(SessionError::ReentrantHook)
+        } else {
+            Ok(())
+        }
+    }
+    /// Atomically retire an idle driver, preserving exposed handles and pending inputs.
+    pub async fn dispose_if_idle(&self) -> bool {
+        if crate::harness::hooks::inside_session_hook(self.id()) {
+            return false;
+        }
+        let state = self.inner.state.lock().await;
+        if state.active.is_some()
+            || (state.failure.is_none()
+                && !self.inner.hooks.failed().await
+                && (self.inner.executions.has_handles()
+                    || self.inner.history.read(|h| {
+                        h.turns.iter().any(|t| !t.state.terminal())
+                            || h.external_requests
+                                .iter()
+                                .any(|r| r.consumed && r.result.is_none() && !r.revoked)
+                    })))
+        {
+            return false;
+        }
+        self.inner.closed.cancel();
+        drop(state);
+        self.dispose().await.is_ok()
+    }
+    /// Release process-local work when the host relinquishes this session.
+    /// Durable history retains unfinished effects for explicit recovery.
+    pub async fn dispose(&self) -> Result<(), SessionError> {
+        if crate::harness::hooks::inside_session_hook(self.id()) {
+            return Err(SessionError::ReentrantHook);
+        }
+        let mut watch = self.inner.changed.subscribe();
+        self.inner.closed.cancel();
+        loop {
+            let mut state = self.inner.state.lock().await;
+            state.failure = Some("session disposed".into());
+            if let Some(active) = &state.active {
+                active.stop.cancel();
+            } else {
+                self.inner.executions.discard();
+                self.inner.progress.close();
+                self.notify();
+                return Ok(());
+            }
+            drop(state);
+            watch
+                .changed()
+                .await
+                .map_err(|_| SessionError::Interrupted("session disposed".into()))?;
+        }
+    }
+    pub fn id(&self) -> Uuid {
+        self.inner.id
+    }
+    pub fn subscribe_progress(&self) -> crate::harness::progress::ProgressReceiver {
+        self.subscribe_progress_with_capacity(
+            crate::harness::progress::ProgressOwner::DEFAULT_CAPACITY,
+        )
+    }
+    pub fn subscribe_progress_with_capacity(
+        &self,
+        capacity: std::num::NonZeroUsize,
+    ) -> crate::harness::progress::ProgressReceiver {
+        self.inner.progress.subscribe(capacity)
+    }
+
+    /// Low-level feed of committed session events, starting at the supplied sequence.
+    /// Use [`Turn::wait`] for replies and requests for human input.
+    pub fn events(&self, next_event_sequence: u64) -> crate::harness::hooks::SessionEvents {
+        self.inner
+            .hooks
+            .subscribe(self.id(), next_event_sequence, self.inner.closed.clone())
+    }
+    pub async fn history(&self) -> SessionHistory {
+        self.inner.history.read(Clone::clone)
+    }
+}
+
+use crate::{
+    conversation::ActionResolution,
+    harness::{
+        budget::{Budget, DefaultBudget},
+        execution::ExecutionControl,
+        hooks::{Event, HarnessEvent, InputEvent, TurnEvent},
+    },
+    tools::{ManagedToolCall, ManagedToolControl, ToolBatchWait, ToolOutput},
+};
+use rig_core::completion::message::UserContent;
+
+#[derive(Debug, Clone)]
+pub struct Input {
+    pub request_id: String,
+    pub parts: Vec<UserContent>,
+    /// Host-owned input metadata passed to storage and turn preparation.
+    pub metadata: Option<serde_json::Value>,
+    pub expected_turn: Option<String>,
+}
+impl Input {
+    pub fn new(parts: Vec<UserContent>) -> Self {
+        Self {
+            request_id: Uuid::now_v7().to_string(),
+            parts,
+            metadata: None,
+            expected_turn: None,
+        }
+    }
+    pub fn request_id(mut self, id: impl Into<String>) -> Self {
+        self.request_id = id.into();
+        self
+    }
+}
+impl From<&str> for Input {
+    fn from(s: &str) -> Self {
+        Self::new(vec![UserContent::text(s)])
+    }
+}
+impl From<String> for Input {
+    fn from(s: String) -> Self {
+        Self::new(vec![UserContent::text(s)])
+    }
+}
+
+/// A human-input request the host can answer with [`Session::resolve`] or [`Session::deny`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingInput {
+    pub id: String,
+    pub prompt: String,
+    /// The application-defined JSON supplied by the tool.
+    pub request: serde_json::Value,
+}
+
+/// What the host can act on after waiting for a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnResult {
+    NeedsInput { requests: Vec<PendingInput> },
+    Redirected { to: String },
+    Completed { answer: String },
+    CommandHandled { command: String },
+    Cancelled,
+    Failed { reason: String },
+}
+
+#[derive(Clone)]
+pub struct Turn {
+    session: Session,
+    id: String,
+}
+impl Turn {
+    /// Request cancellation of this turn.
+    pub async fn cancel(&self) -> Result<(), SessionError> {
+        self.session.cancel_turn(&self.id).await
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub async fn status(&self) -> Result<TurnState, SessionError> {
+        self.session
+            .inner
+            .history
+            .read(|history| {
+                history
+                    .turns
+                    .iter()
+                    .find(|t| t.id == self.id)
+                    .map(|t| t.state.clone())
+            })
+            .ok_or_else(|| SessionError::UnknownTurn(self.id.clone()))
+    }
+    /// Wait for outstanding human input or a terminal result. Each call reads
+    /// committed history, including decisions delivered by another caller.
+    pub async fn wait(&self) -> Result<TurnResult, SessionError> {
+        self.wait_for(|state, history| {
+            Some(match state {
+                TurnState::Queued | TurnState::Active => return None,
+                TurnState::Suspended { .. } => {
+                    let requests: Vec<_> = history
+                        .external_requests
+                        .iter()
+                        .filter(|r| r.turn_id == self.id && r.decision.is_none() && !r.revoked)
+                        .map(|r| PendingInput {
+                            id: r.id.clone(),
+                            prompt: r.prompt.clone(),
+                            request: r.request.clone(),
+                        })
+                        .collect();
+                    if requests.is_empty() {
+                        return None;
+                    }
+                    TurnResult::NeedsInput { requests }
+                }
+                TurnState::Redirected { to } => TurnResult::Redirected { to: to.clone() },
+                TurnState::Completed { answer } => TurnResult::Completed {
+                    answer: answer.clone(),
+                },
+                TurnState::CommandHandled { command } => TurnResult::CommandHandled {
+                    command: command.clone(),
+                },
+                TurnState::Cancelled => TurnResult::Cancelled,
+                TurnState::Failed { reason } => TurnResult::Failed {
+                    reason: reason.clone(),
+                },
+            })
+        })
+        .await
+    }
+
+    /// Wait through any requests for human input until the turn reaches a terminal state.
+    pub async fn wait_until_finished(&self) -> Result<TurnState, SessionError> {
+        self.wait_for(|state, _| state.terminal().then(|| state.clone()))
+            .await
+    }
+
+    async fn wait_for<T>(
+        &self,
+        ready: impl Fn(&TurnState, &SessionHistory) -> Option<T>,
+    ) -> Result<T, SessionError> {
+        let mut changed = self.session.inner.changed.subscribe();
+        loop {
+            let result = self.session.inner.history.read(|history| {
+                let turn = history
+                    .turns
+                    .iter()
+                    .find(|t| t.id == self.id)
+                    .ok_or_else(|| SessionError::UnknownTurn(self.id.clone()))?;
+                Ok::<_, SessionError>(ready(&turn.state, history))
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
+            }
+            self.session.check_hook()?;
+            if let Some(reason) = &self.session.inner.state.lock().await.failure {
+                return Err(SessionError::Interrupted(reason.clone()));
+            }
+            changed
+                .changed()
+                .await
+                .map_err(|_| SessionError::Interrupted("session closed".into()))?;
+        }
+    }
+}
+impl TurnState {
+    pub fn terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Redirected { .. }
+                | Self::Completed { .. }
+                | Self::CommandHandled { .. }
+                | Self::Cancelled
+                | Self::Failed { .. }
+        )
+    }
+}
+
+impl Session {
+    /// The turn currently driving the model, or the most recent parked turn
+    /// when the session is waiting for external input.
+    pub async fn current_turn_id(&self) -> Option<String> {
+        let driver = self.inner.state.lock().await;
+        self.current_turn(&driver)
+    }
+
+    fn current_turn(&self, driver: &DriverState) -> Option<String> {
+        driver.active.as_ref().map(|a| a.turn.clone()).or_else(|| {
+            self.inner.history.read(|h| {
+                h.turns
+                    .iter()
+                    .rev()
+                    .find(|t| matches!(t.state, TurnState::Active | TurnState::Suspended { .. }))
+                    .map(|t| t.id.clone())
+            })
+        })
+    }
+
+    pub async fn turn(&self, id: impl Into<String>) -> Result<Turn, SessionError> {
+        let turn = Turn {
+            session: self.clone(),
+            id: id.into(),
+        };
+        turn.status().await?;
+        Ok(turn)
+    }
+    pub async fn send(&self, input: impl Into<Input>) -> Result<Turn, SessionError> {
+        self.accept(input.into(), None).await
+    }
+    /// Send input and wait for human input or a terminal result, as in [`Turn::wait`].
+    /// Use [`Session::send`] when you need the handle to cancel or wait again.
+    pub async fn send_and_wait(&self, input: impl Into<Input>) -> Result<TurnResult, SessionError> {
+        self.send(input).await?.wait().await
+    }
+
+    pub async fn steer(&self, input: impl Into<Input>) -> Result<Turn, SessionError> {
+        self.send_with_mode(input, DeliveryMode::Steer).await
+    }
+    pub async fn queue(&self, input: impl Into<Input>) -> Result<Turn, SessionError> {
+        self.send_with_mode(input, DeliveryMode::Queue).await
+    }
+    pub async fn send_with_mode(
+        &self,
+        input: impl Into<Input>,
+        delivery: DeliveryMode,
+    ) -> Result<Turn, SessionError> {
+        self.accept(input.into(), Some(delivery)).await
+    }
+    async fn accept(&self, input: Input, mode: Option<DeliveryMode>) -> Result<Turn, SessionError> {
+        self.check_hook()?;
+        if input.parts.is_empty()
+            || input
+                .parts
+                .iter()
+                .any(|p| matches!(p, UserContent::ToolResult(_)))
+        {
+            return Err(SessionError::Conflict(
+                "user input requires authored content".into(),
+            ));
+        }
+        let mut driver = self.inner.state.lock().await;
+        self.check_hook()?;
+        if let Some(failed) = &driver.failure {
+            return Err(SessionError::Interrupted(failed.clone()));
+        }
+        let prior = self.inner.history.read(|h| {
+            h.turns
+                .iter()
+                .find(|t| t.request_id == input.request_id)
+                .cloned()
+        });
+        if let Some(prior) = prior {
+            if prior.input != input.parts
+                || prior.metadata != input.metadata
+                || prior.expected_turn != input.expected_turn
+                || mode.is_some_and(|m| m != prior.delivery)
             {
-                return Err(incompatible(
-                    "cross-model replay of signed, opaque, dual-ID or multimodal content is unsupported",
+                return Err(SessionError::Conflict(
+                    "request ID reused with different input".into(),
                 ));
             }
-            for action in record.actions() {
-                if action.resolution().is_some_and(|resolution| {
-                    resolution
-                        .output()
-                        .content
+            return Ok(Turn {
+                session: self.clone(),
+                id: prior.id,
+            });
+        }
+        let active = self.current_turn(&driver);
+        if input
+            .expected_turn
+            .as_ref()
+            .is_some_and(|t| Some(t.as_str()) != active.as_deref())
+        {
+            return Err(SessionError::Conflict("target turn has changed".into()));
+        }
+        let delivery = mode.unwrap_or(if active.is_some() {
+            DeliveryMode::Steer
+        } else {
+            DeliveryMode::Queue
+        });
+        let id = Uuid::now_v7().to_string();
+        let turn = SavedTurn {
+            id: id.clone(),
+            request_id: input.request_id,
+            user_message_id: Uuid::now_v7().to_string(),
+            input: input.parts,
+            metadata: input.metadata,
+            delivery,
+            expected_turn: input.expected_turn,
+            transcript_position: None,
+            assistant_message_id: None,
+            context: None,
+            state: TurnState::Queued,
+        };
+        self.inner
+            .hooks
+            .emit(self.id(), |event_id| {
+                HarnessEvent::Input(Event {
+                    id: event_id,
+                    turn: Some(id.clone()),
+                    data: InputEvent::Accepted(Box::new(turn)),
+                })
+            })
+            .await?;
+        if let Some(active) = &driver.active {
+            if delivery == DeliveryMode::Steer {
+                active.steer.cancel()
+            }
+        } else if !driver.recover
+            && (delivery == DeliveryMode::Steer || self.next_queued().is_some())
+        {
+            self.launch(&mut driver)?;
+        }
+        self.notify();
+        Ok(Turn {
+            session: self.clone(),
+            id,
+        })
+    }
+
+    fn next_queued(&self) -> Option<SavedTurn> {
+        self.inner.history.read(|history| {
+            let last_delivered = history
+                .turns
+                .iter()
+                .filter(|t| t.transcript_position.is_some())
+                .max_by_key(|t| t.transcript_position);
+            let parked =
+                last_delivered.is_some_and(|t| matches!(t.state, TurnState::Suspended { .. }));
+            history
+                .turns
+                .iter()
+                .find(|t| match t.state {
+                    TurnState::Queued => !parked || t.delivery == DeliveryMode::Steer,
+                    TurnState::Suspended { .. } => history
+                        .external_requests
                         .iter()
-                        .any(|content| matches!(content, ToolResultContent::Image(_)))
-                }) {
-                    return Err(incompatible(
-                        "cross-model replay of image tool results is unsupported",
-                    ));
+                        .filter(|r| r.turn_id == t.id)
+                        .all(|r| r.result.is_some() || r.revoked),
+                    _ => false,
+                })
+                .cloned()
+        })
+    }
+    /// Resume admitted inputs explicitly. A journaled start without an observation
+    /// is an unknown external effect. Its tool is never invoked again automatically.
+    pub async fn resume(&self) -> Result<(), SessionError> {
+        self.check_hook()?;
+        let mut driver = self.inner.state.lock().await;
+        self.check_hook()?;
+        if !driver.recover {
+            return Ok(());
+        }
+        let parked = self.inner.history.read(|h| {
+            h.external_requests
+                .iter()
+                .filter(|r| !r.revoked && r.result.is_none())
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        for request in parked.iter().filter(|r| r.consumed) {
+            // The callback crossed its durable dispatch boundary before shutdown.
+            let recorded = driver
+                .conversation
+                .as_ref()
+                .and_then(|c| {
+                    c.responses()
+                        .get(request.observation.response)?
+                        .actions()
+                        .get(request.observation.action)?
+                        .resolution()
+                })
+                .filter(|result| result.output().metadata.get("running_execution").is_none())
+                .cloned();
+            let result = recorded.unwrap_or_else(|| {
+                ActionResolution::Failed(ToolOutput::text(
+                    "Execution was interrupted after dispatch. Its outcome is unknown.",
+                ))
+            });
+            self.hitl(
+                &request.turn_id,
+                &request.id,
+                request.origin,
+                request.observation,
+                crate::harness::hooks::HitlChange::Finished { result },
+            )
+            .await?;
+        }
+        driver.recover = false;
+        self.launch(&mut driver)?;
+        drop(driver);
+        // A decision may already be durable when the process stops before
+        // consuming it. Redelivery and explicit recovery share the same claim.
+        for request in parked {
+            if let Some(decision) = request.decision {
+                if request.denied {
+                    let reason = decision["denied"].as_str().unwrap_or("denied").to_owned();
+                    self.deny(&request.id, reason).await?;
+                } else {
+                    self.resolve(&request.id, decision).await?;
                 }
             }
         }
         Ok(())
     }
+
+    fn launch(&self, driver: &mut DriverState) -> Result<(), SessionError> {
+        let pending = driver
+            .conversation
+            .as_ref()
+            .is_some_and(|c| c.pending_count() > 0);
+        let next = self.inner.history.read(|h| {
+            if pending {
+                h.response_owners
+                    .last()
+                    .and_then(|owner| {
+                        h.turns.iter().find(|t| {
+                            t.id == *owner
+                                && (t.state == TurnState::Active
+                                    || matches!(t.state, TurnState::Suspended { .. }))
+                        })
+                    })
+                    .cloned()
+            } else {
+                h.turns
+                    .iter()
+                    .find(|t| t.state == TurnState::Active)
+                    .cloned()
+            }
+        });
+        if pending && next.is_none() {
+            return Err(SessionError::Conflict(
+                "unowned interrupted actions require manual recovery".into(),
+            ));
+        }
+        let next = next.or_else(|| self.next_queued());
+        let Some(next) = next else { return Ok(()) };
+        let mut conversation = driver.conversation.take().ok_or_else(|| {
+            SessionError::Interrupted("conversation already owned by worker".into())
+        })?;
+        let controls = Controls::new(next.id.clone());
+        if self.inner.history.read(|h| {
+            h.turns.iter().any(|t| {
+                t.id != next.id && t.state == TurnState::Queued && t.delivery == DeliveryMode::Steer
+            })
+        }) {
+            controls.steer.cancel();
+        }
+        driver.active = Some(controls.clone());
+        let session = self.clone();
+        tokio::spawn(async move {
+            use futures::FutureExt;
+            let result = tokio::select! {
+                biased;
+                _ = session.inner.closed.cancelled() => Err(SessionError::Interrupted("session disposed".into())),
+                result = std::panic::AssertUnwindSafe(session.drive(&mut conversation,next,controls)).catch_unwind() =>
+                    result.unwrap_or_else(|_| Err(SessionError::Interrupted("session worker panicked".into()))),
+            };
+            let mut state = session.inner.state.lock().await;
+            // A clean idle handoff puts the conversation back before releasing its lock.
+            if let Err(err) = result {
+                state.failure = Some(err.to_string());
+                state.active = None;
+                state.conversation = Some(conversation);
+            }
+            session.notify();
+        });
+        Ok(())
+    }
+
+    fn notify(&self) {
+        self.inner
+            .changed
+            .send_modify(|sequence| *sequence = sequence.wrapping_add(1));
+    }
+    async fn change(&self, turn: &str, change: TurnEvent) -> Result<(), SessionError> {
+        self.inner
+            .hooks
+            .emit(self.id(), |id| {
+                HarnessEvent::Turn(Event {
+                    id,
+                    turn: Some(turn.to_owned()),
+                    data: change,
+                })
+            })
+            .await?;
+        self.notify();
+        Ok(())
+    }
+
+    /// Request cancellation of an active or suspended turn by ID.
+    pub async fn cancel_turn(&self, id: &str) -> Result<(), SessionError> {
+        self.check_hook()?;
+        let mut state = self.inner.state.lock().await;
+        if let Some(active) = &state.active
+            && active.turn == id
+        {
+            let _publishing = active.publication.lock().await;
+            active.stop.cancel();
+            return Ok(());
+        }
+        if self.inner.history.read(|h| {
+            h.turns
+                .iter()
+                .any(|t| t.id == id && matches!(t.state, TurnState::Suspended { .. }))
+        }) {
+            // A steered-away call already exposed its execution handle. Only
+            // cancel the unpublished proposals still owned by this turn.
+            if self
+                .inner
+                .history
+                .read(|h| h.response_owners.last().is_some_and(|owner| owner == id))
+                && let Some(c) = &mut state.conversation
+            {
+                c.bind_hooks(self.inner.hooks.clone(), Some(id.to_owned()));
+                c.reactivate();
+                for action in c.pending_actions()?.actions {
+                    self.revoke_requests(&self.inner.history.call_id(c.action_position(&action)?))
+                        .await?;
+                }
+                self.seal_pending(c, "Turn cancelled").await?;
+            }
+            self.change(id, TurnEvent::Cancelled).await?;
+            if state.active.is_none() && !state.recover {
+                self.launch(&mut state)?;
+            }
+            return Ok(());
+        }
+        Err(SessionError::Conflict(
+            "target turn is no longer active".into(),
+        ))
+    }
 }
 
-#[cfg(test)]
-mod history_tests;
-
-mod compaction;
-
-#[cfg(test)]
-mod compaction_tests;
-
-mod resume;
-pub use resume::ResumeError;
+impl Controls {
+    fn new(turn: String) -> Self {
+        Self {
+            turn,
+            publication: Arc::default(),
+            waits: Arc::default(),
+            steer: CancellationToken::new(),
+            stop: CancellationToken::new(),
+        }
+    }
+}

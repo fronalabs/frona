@@ -2,7 +2,7 @@
 
 type RequestSettings = (Option<u64>, Option<f64>);
 pub mod provider;
-#[path = "../../../frona-harness/tests/helpers/rig.rs"]
+#[path = "../../../frona-harness/tests/sdk/support/rig.rs"]
 pub mod rig;
 
 // Each integration test file compiles as its own binary and pulls in this
@@ -18,13 +18,11 @@ use frona::db::repo::generic::SurrealRepo;
 use frona::inference::provider::service::ModelProviderService;
 use frona::policy::service::PolicyService;
 use frona::tool::{AgentTool, InferenceContext, ToolDefinition, ToolOutput};
-use frona_harness::{
+use frona_harness::inference::{
+    ModelGroup, Usage,
     config::RetryConfig,
-    inference::{
-        ModelGroup, Usage,
-        error::InferenceError,
-        provider::{ModelConfig, ModelProvider},
-    },
+    error::InferenceError,
+    provider::{ModelConfig, ModelProvider},
 };
 use surrealdb::{Surreal, engine::local::Db};
 
@@ -460,9 +458,9 @@ impl ModelProvider for MockModelProvider {
                         }
                     };
                     let usage = *provider.usage.lock().unwrap();
-                    rig::reply(frona_harness::ModelOutput::new(
+                    rig::reply(frona_harness::inference::ModelOutput::new(
                         content,
-                        frona_harness::UsageReport::Reported(usage),
+                        frona_harness::inference::UsageReport::Reported(usage),
                     ))
                     .await
                 })
@@ -897,7 +895,7 @@ pub async fn parse_sse_frame(event: axum::response::sse::Event) -> Option<SseFra
 
 /// Drain all pending SSE events from a receiver, parse each into `SseFrame`.
 pub async fn drain_sse_frames(
-    rx: &mut mpsc::UnboundedReceiver<Result<axum::response::sse::Event, std::convert::Infallible>>,
+    rx: &mut mpsc::Receiver<Result<axum::response::sse::Event, std::convert::Infallible>>,
 ) -> Vec<SseFrame> {
     let mut frames = Vec::new();
     while let Ok(Ok(event)) = rx.try_recv() {
@@ -1109,13 +1107,13 @@ pub fn test_memory_service(
 /// This exercises the full production path: serialize → dispatch → fan-out.
 pub async fn test_event_sender() -> (
     frona::chat::broadcast::EventSender,
-    mpsc::UnboundedReceiver<Result<axum::response::sse::Event, std::convert::Infallible>>,
+    mpsc::Receiver<Result<axum::response::sse::Event, std::convert::Infallible>>,
     frona::chat::broadcast::BroadcastService,
 ) {
     let broadcast = frona::chat::broadcast::BroadcastService::new();
     let event_sender = broadcast.create_event_sender("test-user", "test-chat", None);
 
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(256);
     broadcast.register_session("test-user", tx).await;
 
     (event_sender, rx, broadcast)

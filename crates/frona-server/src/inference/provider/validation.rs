@@ -10,7 +10,7 @@ use crate::{
         CredentialBinding, PendingCredentialStatus, ProviderCredentials,
     },
 };
-use frona_harness::config::CredentialMethod;
+use frona_harness::inference::config::CredentialMethod;
 
 use crate::inference::provider::build_provider;
 use frona_harness::inference::provider::{
@@ -565,7 +565,7 @@ mod tests {
                 ..Default::default()
             },
             credential: CandidateCredential::New {
-                method: frona_harness::config::CredentialMethod::ApiKey,
+                method: frona_harness::inference::config::CredentialMethod::ApiKey,
                 document: crate::credential::managed::integration::static_secret::document(
                     key.into(),
                 ),
@@ -588,7 +588,7 @@ mod tests {
     fn test_binding(endpoint: &str) -> CredentialBinding {
         CredentialBinding {
             provider: "openai".into(),
-            adapter: frona_harness::config::AdapterId::Openai,
+            adapter: frona_harness::inference::config::AdapterId::Openai,
             effective_endpoint: Some(endpoint.into()),
             source: "database".into(),
             authentication_attributes: Default::default(),
@@ -722,7 +722,7 @@ mod tests {
         changed.provider = "other".into();
         changed_bindings.push(changed);
         let mut changed = a_binding.clone();
-        changed.adapter = frona_harness::config::AdapterId::Anthropic;
+        changed.adapter = frona_harness::inference::config::AdapterId::Anthropic;
         changed_bindings.push(changed);
         let mut changed = a_binding.clone();
         changed.source = "environment:OPENAI_API_KEY".into();

@@ -51,13 +51,13 @@ async fn caller_rejected_and_budget_blocked_reads_do_not_establish_inspection() 
             .run_with(input(), |run| {
                 if reject {
                     run.before_tool(|_| async {
-                        Ok::<_, ()>(frona_harness::ToolDecision::Reject(
+                        Ok::<_, ()>(frona_harness::tools::ToolDecision::Reject(
                             "caller declined".into(),
                         ))
                     })
                 } else {
-                    run.budget(frona_harness::DefaultBudget::new(
-                        frona_harness::BudgetLimits {
+                    run.budget(frona_harness::harness::budget::DefaultBudget::new(
+                        frona_harness::harness::budget::BudgetLimits {
                             tool_calls: Some(0),
                             ..Default::default()
                         },

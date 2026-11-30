@@ -12,9 +12,16 @@ use crate::{
     storage::Attachment,
 };
 use async_trait::async_trait;
+use frona_harness::turn::dispatch;
 use frona_harness::{
-    self as harness, ActionResolution, Conversation, ExecutionControl, ExecutionStop,
-    PendingAction, Tool, ToolContext, ToolDispatchError, ToolError, ToolResult,
+    conversation::{ActionKind, ActionResolution, Conversation, ConversationError, PendingAction},
+    harness::{
+        execution::{ExecutionControl, ExecutionStop},
+        report::ActionPosition,
+    },
+    inference::submission::call_arguments,
+    tools::{self, Tool, ToolContext, ToolDispatchError, ToolError, ToolResult},
+    turn::SubmissionError,
 };
 use rig_core::completion::request::ToolDefinition;
 use serde_json::Value;
@@ -43,16 +50,16 @@ impl From<ToolDispatchError> for RuntimeToolBatchError {
         }
     }
 }
-impl From<harness::ConversationError> for RuntimeToolBatchError {
-    fn from(error: harness::ConversationError) -> Self {
+impl From<ConversationError> for RuntimeToolBatchError {
+    fn from(error: ConversationError) -> Self {
         ToolDispatchError::from(error).into()
     }
 }
 
 pub(crate) struct ManagedDispatch {
-    pub manager: std::sync::Arc<harness::tools::ToolExecutions>,
-    pub control: harness::tools::ManagedToolControl,
-    pub max_wait: std::time::Duration,
+    pub manager: std::sync::Arc<tools::ToolExecutions>,
+    pub control: tools::ManagedToolControl,
+    pub batch_grace: std::time::Duration,
     pub steer: tokio_util::sync::CancellationToken,
 }
 
@@ -92,7 +99,7 @@ impl<'a> RuntimeToolDispatcher<'a> {
 
     async fn outcome_at(
         &self,
-        position: harness::ActionPosition,
+        position: ActionPosition,
         resolution: ActionResolution,
     ) -> Result<RuntimeToolOutcome, ToolDispatchError> {
         let effects = ToolEffects::read(resolution.output())
@@ -166,79 +173,34 @@ impl<'a> RuntimeToolDispatcher<'a> {
         execution: ExecutionControl<'_>,
         maximum: std::num::NonZeroUsize,
     ) -> Result<Vec<RuntimeToolOutcome>, RuntimeToolBatchError> {
-        let started = tokio::time::Instant::now();
-        let mut definitions = Vec::new();
         let mut positions = Vec::new();
+        let registry = std::sync::Arc::new(self.registry.clone());
+        let context = std::sync::Arc::new(self.context.clone());
+        let mut calls = Vec::new();
+        let mut polls = Vec::new();
+        let mut observed_polls = futures::stream::FuturesUnordered::new();
+        let wait = self
+            .managed
+            .map(|managed| tools::ToolBatchWait::new(actions.len(), managed.batch_grace));
         for action in actions {
             let proposal = conversation.action_proposal(action)?;
             positions.push(conversation.action_position(action)?);
-            if self.managed.is_some()
-                && proposal.call.function.name.as_str() == "wait"
-                && proposal
-                    .offered_tools
-                    .iter()
-                    .any(|d| d.name.as_str() == "wait")
+            let name = &proposal.call.function.name;
+            let offered = proposal.offered_tools.iter().any(|d| &d.name == name);
+            if offered
+                && name.as_str() == "wait"
+                && let (Some(managed), Some(wait)) = (self.managed, &wait)
             {
                 conversation.tool_proposal(action)?;
-                definitions.push(None);
-                continue;
-            }
-            let definition = self
-                .registry
-                .definitions()
-                .iter()
-                .find(|d| d.id == proposal.call.function.name.as_str());
-            if !proposal
-                .offered_tools
-                .iter()
-                .any(|d| d.name == proposal.call.function.name)
-                || definition.is_none()
-            {
-                let mut results = Vec::new();
-                for action in actions {
-                    let proposal = conversation.action_proposal(action)?;
-                    let name = proposal.call.function.name.to_string();
-                    let offered = proposal
-                        .offered_tools
-                        .iter()
-                        .any(|d| d.name == proposal.call.function.name);
-                    let registered = (self.managed.is_some() && name == "wait")
-                        || self.registry.definitions().iter().any(|d| d.id == name);
-                    let result = if offered && registered {
-                        Box::pin(self.execute(conversation, action, execution)).await
-                    } else {
-                        let feedback = if !offered {
-                            format!("Tool '{name}' was not offered for this request.")
-                        } else {
-                            format!("Tool '{name}' is not registered.")
-                        };
-                        self.reject(conversation, action, execution, feedback).await
-                    };
-                    match result {
-                        Ok(result) => results.push(result),
-                        Err(error) => {
-                            return Err(RuntimeToolBatchError {
-                                error,
-                                attachments: results
-                                    .iter()
-                                    .flat_map(|r: &RuntimeToolOutcome| r.attachments.clone())
-                                    .collect(),
-                            });
-                        }
-                    }
+                // A poll may already be ready while new invocations are being admitted.
+                if actions.len() > 1 {
+                    let args = call_arguments(&proposal.call.function);
+                    let id = super::str_arg(&args, "id").unwrap_or("").to_owned();
+                    let state = &self.history.service.executions;
+                    let user = &self.context.user.id;
+                    let chat = &self.context.chat.as_ref().expect("validated chat").id;
+                    observed_polls.push(async move { state.wait(user, chat, &id).await });
                 }
-                return Ok(results);
-            }
-            conversation.tool_proposal(action)?;
-            definitions.push(definition.cloned());
-        }
-        let mut calls = Vec::new();
-        let registry = std::sync::Arc::new(self.registry.clone());
-        let context = std::sync::Arc::new(self.context.clone());
-        let mut polls = Vec::new();
-        for (action, definition) in actions.iter().zip(definitions) {
-            let Some(definition) = definition else {
-                let batch = self.managed.expect("wait requires managed dispatch");
                 polls.push((
                     action,
                     Box::new(super::chat_executions::WaitTool {
@@ -253,13 +215,31 @@ impl<'a> RuntimeToolDispatcher<'a> {
                         claim: None,
                         user_id: &self.context.user.id,
                         chat_id: &self.context.chat.as_ref().expect("validated chat").id,
-                        started,
-                        max_wait: batch.max_wait,
-                        steer: &batch.steer,
+                        steer: &managed.steer,
+                        batch: wait.clone(),
                     }) as Box<dyn Tool>,
                 ));
                 continue;
+            }
+            let definition = self
+                .registry
+                .definitions()
+                .iter()
+                .find(|d| d.id == name.as_str());
+            let Some(definition) = definition.filter(|_| offered).cloned() else {
+                let feedback = if offered {
+                    format!("Tool '{name}' is not registered.")
+                } else {
+                    format!("Tool '{name}' was not offered for this request.")
+                };
+                self.reject(conversation, action, execution, feedback)
+                    .await?;
+                if let Some(wait) = &wait {
+                    wait.completed();
+                }
+                continue;
             };
+            conversation.tool_proposal(action)?;
             calls.push((
                 action,
                 Box::new(RuntimeInvocation {
@@ -279,41 +259,57 @@ impl<'a> RuntimeToolDispatcher<'a> {
                 }) as Box<dyn Tool>,
             ));
         }
-        let resolutions = if let Some(batch) = self.managed {
-            let managed_calls = calls
-                .into_iter()
-                .map(|(action, tool)| {
-                    let position = conversation.action_position(action)?;
-                    Ok(harness::tools::ManagedToolCall {
-                        action,
-                        id: self.history.call_id(position).map_err(|e| {
-                            ToolDispatchError::Stop(ExecutionStop::Storage(Box::new(e)))
-                        })?,
-                        tool,
+        let dispatch = async {
+            let resolutions = if let (Some(batch), Some(wait)) = (self.managed, &wait) {
+                let managed_calls = calls
+                    .into_iter()
+                    .map(|(action, tool)| {
+                        let position = conversation.action_position(action)?;
+                        Ok(tools::ManagedToolCall {
+                            action,
+                            id: self.history.call_id(position).map_err(|e| {
+                                ToolDispatchError::Stop(ExecutionStop::Storage(Box::new(e)))
+                            })?,
+                            tool,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>, ToolDispatchError>>()?;
-            conversation
-                .execute_managed_tools(
-                    &batch.manager,
-                    managed_calls,
-                    batch.control.clone(),
-                    batch.max_wait,
-                    &batch.steer,
-                )
-                .await
-        } else {
-            conversation
-                .execute_tool_instances(&mut calls, execution, maximum)
-                .await
-        };
-        let resolutions = match resolutions {
-            Ok(_) if !polls.is_empty() => {
-                conversation
-                    .execute_tool_instances(&mut polls, execution, maximum)
+                    .collect::<Result<Vec<_>, ToolDispatchError>>()?;
+                batch
+                    .manager
+                    .execute_managed_tools_in_batch(
+                        conversation,
+                        managed_calls,
+                        batch.control.clone(),
+                        wait,
+                        &batch.steer,
+                    )
                     .await
+            } else {
+                dispatch::execute_tool_instances(conversation, &mut calls, execution, maximum).await
+            };
+            match resolutions {
+                Ok(_) if !polls.is_empty() => {
+                    dispatch::execute_tool_instances(conversation, &mut polls, execution, maximum)
+                        .await
+                }
+                result => result,
             }
-            result => result,
+        };
+        let resolutions = if let Some(wait) = &wait
+            && !observed_polls.is_empty()
+        {
+            use futures::StreamExt;
+            tokio::pin!(dispatch);
+            tokio::select! {
+                biased;
+                result = &mut dispatch => result,
+                _ = observed_polls.next() => {
+                    wait.completed();
+                    dispatch.await
+                }
+            }
+        } else {
+            dispatch.await
         };
         resolutions.map_err(|error| RuntimeToolBatchError {
             error,
@@ -338,7 +334,7 @@ impl<'a> RuntimeToolDispatcher<'a> {
         Ok(results)
     }
     pub async fn reject(
-        &mut self,
+        &self,
         conversation: &mut Conversation,
         action: &PendingAction,
         execution: ExecutionControl<'_>,
@@ -351,18 +347,18 @@ impl<'a> RuntimeToolDispatcher<'a> {
                 .stop_execution(e.into_execution_stop().expect("cancellation"))
                 .await);
         }
-        let resolution = if conversation.action(action)?.kind == harness::ActionKind::Submission {
+        let resolution = if conversation.action(action)?.kind == ActionKind::Submission {
             conversation
                 .revise_submission(action, feedback.clone())
                 .await
                 .map_err(|e| match e {
-                    harness::SubmissionError::Conversation(e) => ToolDispatchError::from(e),
+                    SubmissionError::Conversation(e) => ToolDispatchError::from(e),
                     e => ToolDispatchError::ToolHook(e.to_string()),
                 })?;
-            ActionResolution::Rejected(harness::ToolOutput::text(feedback))
+            ActionResolution::Rejected(tools::ToolOutput::text(feedback))
         } else {
             conversation
-                .reject_tool(action, harness::ToolOutput::text(feedback))
+                .reject_tool(action, tools::ToolOutput::text(feedback))
                 .await?
         };
         if let Err(e) = execution.check_cancellation() {
@@ -385,7 +381,11 @@ impl Tool for RuntimeInvocation {
     fn definition(&self) -> &ToolDefinition {
         &self.definition
     }
-    async fn call(&mut self, arguments: Value, control: &ToolContext<'_>) -> ToolResult {
+    async fn call(
+        &mut self,
+        arguments: Value,
+        control: &ToolContext<'_>,
+    ) -> ToolResult<tools::ToolOutcome> {
         if !self.managed {
             self.history
                 .ensure_executing()
@@ -415,7 +415,7 @@ impl Tool for RuntimeInvocation {
                     .map_err(|e| ExecutionStop::Storage(Box::new(e)))?;
             }
         }
-        result
+        result.map(tools::ToolOutcome::Finished)
     }
 }
 pub async fn invoke_runtime_tool(
@@ -430,7 +430,7 @@ pub async fn invoke_runtime_tool(
     call_runtime_tool(registry, ctx, name, arguments, control).await
 }
 
-async fn call_runtime_tool(
+pub(crate) async fn call_runtime_tool(
     registry: &AgentToolRegistry,
     ctx: &InferenceContext,
     name: &str,
@@ -492,7 +492,7 @@ pub fn project_messages(
                         UserContent::ToolResult(mut result) => {
                             let mut images = Vec::new();
                             result.content.retain(|content| {
-                                if let harness::ToolContent::Image(image) = content {
+                                if let tools::ToolContent::Image(image) = content {
                                     images.push(UserContent::Image(image.clone()));
                                     false
                                 } else {
@@ -520,11 +520,7 @@ pub(crate) fn project_assistant(assistant: &mut rig_core::message::AssistantMess
         if let AssistantContent::ToolCall(call) = item {
             call.function = rig_core::message::ToolFunction::new(
                 call.function.name.clone(),
-                project_arguments(
-                    call.function.name.as_str(),
-                    harness::inference::submission::call_arguments(&call.function),
-                )
-                .0,
+                project_arguments(call.function.name.as_str(), call_arguments(&call.function)).0,
             );
         }
     }

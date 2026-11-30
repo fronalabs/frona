@@ -561,7 +561,7 @@ impl TaskExecutor {
 
         self.save_initial_message_if_needed(&task, &chat_id).await?;
 
-        let budget = Arc::new(frona_harness::DefaultBudget::default());
+        let budget = Arc::new(frona_harness::harness::budget::DefaultBudget::default());
         for turn in 0..MAX_TASK_RETRIES {
             if cancel_token.is_cancelled() {
                 self.handle_cancelled(&task).await?;
@@ -634,19 +634,24 @@ impl TaskExecutor {
                 continuation_prompt: continuation_prompt.clone(),
             });
             let filters = tool_filters_for_task(&task);
-            let result = self
-                .harness
-                .run_loop(
-                    &task.user_id,
-                    &chat_id,
-                    &agent_msg_id,
-                    cancel_token.clone(),
-                    builder,
-                    &filters,
-                    None,
-                    crate::inference::RuntimeControls::new(budget.clone()),
-                )
-                .await;
+            // Embedded tool-history queries run on their caller's stack. Poll
+            // the model loop separately from the task recovery call chain.
+            let harness = self.harness.clone();
+            let user = task.user_id.clone();
+            let chat = chat_id.clone();
+            let message = agent_msg_id.clone();
+            let cancel = cancel_token.clone();
+            let controls = crate::inference::RuntimeControls::new(budget.clone());
+            let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                harness
+                    .run_loop(
+                        &user, &chat, &message, cancel, builder, &filters, None, controls,
+                    )
+                    .await
+            }));
+            let result = worker
+                .await
+                .map_err(|e| AppError::Internal(format!("Task model loop interrupted: {e}")))?;
 
             match result {
                 Ok(crate::agent::harness::AgentLoopOutcome {
@@ -768,7 +773,7 @@ impl TaskExecutor {
         }
 
         let error = AppError::Inference(Box::new(frona_harness::inference::InferenceError::Stop(
-            frona_harness::ExecutionStop::Stopped(
+            frona_harness::harness::execution::ExecutionStop::Stopped(
                 "maximum task continuation turns reached without a lifecycle result".into(),
             ),
         )));

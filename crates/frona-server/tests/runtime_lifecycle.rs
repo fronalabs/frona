@@ -3,10 +3,10 @@ use frona::agent::models::CreateAgentRequest;
 use frona::chat::message::models::MessageStatus;
 use frona::chat::message::models::SendMessageRequest;
 use frona::inference::hitl::HitlResponse;
-use frona_harness::config::ProviderModel;
 use frona_harness::inference::InferenceError;
 use frona_harness::inference::ModelConfig;
 use frona_harness::inference::ModelGroup;
+use frona_harness::inference::config::ProviderModel;
 use frona_harness::inference::provider::ModelProvider;
 use frona_harness::inference::provider::ModelRequestSettings;
 use rig_core::completion::{
@@ -22,12 +22,21 @@ use surrealdb::{Surreal, engine::local::Db};
 
 #[derive(Clone)]
 struct Script {
+    first_request: Arc<
+        Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                std::sync::mpsc::Receiver<()>,
+            )>,
+        >,
+    >,
     turns: Arc<Mutex<VecDeque<Vec<AssistantContent>>>>,
     history: Arc<Mutex<Vec<Vec<Message>>>>,
 }
 impl Script {
     fn new(turns: Vec<Vec<AssistantContent>>) -> Arc<Self> {
         Arc::new(Self {
+            first_request: Default::default(),
             turns: Arc::new(Mutex::new(turns.into())),
             history: Arc::new(Mutex::new(Vec::new())),
         })
@@ -43,6 +52,13 @@ impl ModelProvider for Script {
         Ok(frona_harness::inference::provider::ResolvedModel::new(
             helpers::rig::model(model.model_id.clone(), move |request, mode| {
                 let content = if matches!(mode, rig_core::wire::Mode::Streaming) {
+                    let gate = script.first_request.lock().unwrap().take();
+                    if let Some((entered, release)) = gate {
+                        entered.send(()).unwrap();
+                        release
+                            .recv_timeout(std::time::Duration::from_secs(15))
+                            .expect("release provider");
+                    }
                     script.history.lock().unwrap().push(
                         request
                             .chat_history
@@ -70,9 +86,9 @@ impl ModelProvider for Script {
                         "Earlier work: created note.txt and asked the user.",
                     )]
                 };
-                helpers::rig::reply(frona_harness::ModelOutput::new(
+                helpers::rig::reply(frona_harness::inference::ModelOutput::new(
                     content,
-                    frona_harness::UsageReport::Reported(Usage::default()),
+                    frona_harness::inference::UsageReport::Reported(Usage::default()),
                 ))
             }),
         ))
@@ -83,7 +99,7 @@ fn group(provider: Arc<Script>) -> ModelGroup {
         name: "primary".into(),
         main: ModelConfig {
             catalog_provider: String::new(),
-            provider_handle: frona_harness::Handle::try_new("fixture").unwrap(),
+            provider_handle: frona_harness::inference::Handle::try_new("fixture").unwrap(),
             model_id: "fixture".into(),
             provider: ProviderModel::Generic,
             request_settings: ModelRequestSettings::default(),
@@ -92,7 +108,7 @@ fn group(provider: Arc<Script>) -> ModelGroup {
         max_tokens: Some(1024),
         temperature: None,
         context_window: 128_000,
-        retry: frona_harness::config::RetryConfig {
+        retry: frona_harness::inference::config::RetryConfig {
             max_retries: 0,
             ..Default::default()
         },
@@ -553,6 +569,7 @@ impl frona::tool::AgentTool for Checkpoint {
         use frona::inference::hitl::HitlRequest;
         use frona::inference::tool_call::ToolStatus;
         Ok(frona::tool::ToolOutput::text("").with_hitl(Hitl {
+            request_id: None,
             prompt: "Review?".into(),
             url: String::new(),
             request: HitlRequest::Question { options: vec![] },
@@ -1554,6 +1571,20 @@ impl frona::tool::AgentTool for HeldBuild {
             parameters: serde_json::json!({"type":"object","properties":{}}),
         }]
     }
+    async fn on_resume(
+        &self,
+        _: &str,
+        _: &frona::inference::HitlRequest,
+        response: frona::inference::HitlResponse,
+        _: &frona::tool::InferenceContext,
+    ) -> Result<frona::inference::HitlOutcome, frona::core::error::AppError> {
+        match response {
+            frona::inference::HitlResponse::Choice(choice) if choice == "yes" => {
+                Ok(frona::inference::HitlOutcome::Resolved("compiled".into()))
+            }
+            _ => Ok(frona::inference::HitlOutcome::Denied("declined".into())),
+        }
+    }
     async fn execute(
         &self,
         _: &str,
@@ -1569,6 +1600,7 @@ impl frona::tool::AgentTool for HeldBuild {
         let result = frona::tool::ToolOutput::text("compiled");
         if self.approval {
             return Ok(result.with_hitl(frona::inference::Hitl {
+                request_id: None,
                 prompt: "Continue?".into(),
                 url: String::new(),
                 request: frona::inference::HitlRequest::Question {
@@ -1649,7 +1681,7 @@ async fn follow_up_scenario(mode: &str) {
         ..Default::default()
     });
     let mut model = group(script.clone());
-    model.inference.tool_max_wait_ms = 10_000;
+    model.inference.tool_batch_grace_ms = 10_000;
     let runtime = fixture(db, dir.path(), model, vec![gate.clone(), fast.clone()]).await;
     let user = create_user(&runtime, frona::handle!("alice"), "Alice")
         .await
@@ -2029,7 +2061,8 @@ async fn parallel_poll_scenario() {
     let mut batch = call("fast_check", json!({}));
     batch.extend(call("held_build", json!({})));
     let script = Script::new(vec![batch, vec![AssistantContent::text("redirected")]]);
-    let model = group(script.clone());
+    let mut model = group(script.clone());
+    model.inference.tool_batch_grace_ms = 2_000;
     let build = Arc::new(HeldBuild::default());
     let fast = Arc::new(HeldBuild {
         name: Some("fast_check"),
@@ -2109,6 +2142,43 @@ async fn parallel_poll_scenario() {
         running
     );
 
+    // No steer: a fresh call and a wait on an earlier execution share one timer.
+    let mut mixed = poll();
+    mixed.extend(call("fast_check", json!({})));
+    script
+        .turns
+        .lock()
+        .unwrap()
+        .extend([mixed, vec![AssistantContent::text("mixed batch done")]]);
+    probe.send("check while waiting for compiler").await;
+    fast.entered.notified().await;
+    let requests = script.history.lock().unwrap().len();
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    tokio::time::resume();
+    assert_eq!(script.history.lock().unwrap().len(), requests);
+    fast.release.notify_one();
+    let final_id = probe.done("mixed batch done").await;
+    assert_latest_request_replays(&runtime, &chat.id, &final_id, &ctx, &script).await;
+    let calls = service.get_tool_calls_by_message(&final_id).await.unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls
+            .iter()
+            .find(|c| c.name == "fast_check")
+            .unwrap()
+            .result,
+        "compiled"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(
+            &calls.iter().find(|c| c.name == "wait").unwrap().result
+        )
+        .unwrap(),
+        running
+    );
+    fast.finished.notified().await;
+
     let count = script.history.lock().unwrap().len();
     build.release.notify_one();
     build.finished.notified().await;
@@ -2141,6 +2211,36 @@ async fn parallel_poll_scenario() {
     );
     fast.release.notify_one();
     fast.finished.notified().await;
+    // A rejection also completes a batch member, in either proposal order.
+    for reject_first in [false, true] {
+        let mut rejected = call("unknown_tool", json!({}));
+        let mut held = call("fast_check", json!({}));
+        let batch = if reject_first {
+            rejected.append(&mut held);
+            rejected
+        } else {
+            held.append(&mut rejected);
+            held
+        };
+        script
+            .turns
+            .lock()
+            .unwrap()
+            .extend([batch, vec![AssistantContent::text("rejection handled")]]);
+        probe.send("run checks with an unknown tool").await;
+        fast.entered.notified().await;
+        let response = probe.done("rejection handled").await;
+        let calls = service.get_tool_calls_by_message(&response).await.unwrap();
+        assert_eq!(calls.len(), 2);
+        let pending = calls.iter().find(|c| c.name == "fast_check").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&pending.result).unwrap(),
+            json!({"status":"running","execution_id":pending.id})
+        );
+        assert!(calls.iter().any(|c| c.name == "unknown_tool" && !c.success));
+        fast.release.notify_one();
+        fast.finished.notified().await;
+    }
     shutdown(&runtime).await;
     drop(probe);
     drop(runtime);
@@ -2167,9 +2267,7 @@ async fn parallel_poll_scenario() {
     assert_eq!(
         calls
             .iter()
-            .filter(|c| c.name == "wait"
-                && !c.success
-                && c.result.contains("execution handle unavailable"))
+            .filter(|c| c.name == "wait" && !c.success && c.result.contains("ProcessNotRunning"))
             .count(),
         1
     );

@@ -1,479 +1,596 @@
-pub use crate::retry_config::RetryConfig;
-use std::{collections::HashMap, sync::Arc};
+//! Provider, model and request configuration.
+mod registry;
+use crate::inference::Handle;
+pub use crate::inference::retry_config::RetryConfig;
+pub use registry::ModelRegistryConfig;
+pub(crate) use registry::compile_request;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_aux::field_attributes::deserialize_bool_from_anything;
 
-use serde::de::DeserializeOwned;
-
-use crate::Handle;
-pub use crate::config::{
-    ApiSurface, CommonModelFields, InferenceConfig, ModelGroupConfig, ModelProviderConfig,
-    ProviderModel,
-};
-
-use crate::inference::error::InferenceError;
-use crate::inference::{
-    ModelGroup,
-    provider::{ModelConfig, ModelProvider},
-};
-
-#[derive(Debug)]
-pub struct ModelRegistryConfig {
-    pub providers: HashMap<Handle, ModelProviderConfig>,
-    pub models: HashMap<String, ModelGroupConfig>,
-    pub skip_auto_discover: bool,
+#[derive(
+    Debug, Clone, Default, Deserialize, Serialize, JsonSchema, frona_derive::ParameterMetadata,
+)]
+#[parameter(crate = "crate")]
+#[serde(default)]
+pub struct CommonModelFields {
+    #[schemars(description = "Model ID (without provider prefix).")]
+    #[parameter(skip)]
+    pub model: String,
+    #[serde(default)]
+    #[schemars(description = "Fallback models tried in order if the primary fails.")]
+    #[parameter(skip)]
+    pub fallbacks: Vec<ModelGroupConfig>,
+    #[serde(default)]
+    #[schemars(description = "Maximum tokens to generate per response.")]
+    #[parameter(
+        bedrock = "inferenceConfig.maxTokens",
+        open_ai_chat = "max_completion_tokens",
+        responses = "max_output_tokens",
+        gemini = "generationConfig.maxOutputTokens",
+        ollama = "options.num_predict"
+    )]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    #[schemars(description = "Sampling temperature (0.0-2.0).")]
+    #[parameter(
+        bedrock = "inferenceConfig.temperature",
+        gemini = "generationConfig.temperature",
+        ollama = "options.temperature"
+    )]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    #[schemars(description = "Context window size override.")]
+    #[parameter(skip)]
+    pub context_window: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Retry configuration for this model group.")]
+    #[parameter(skip)]
+    pub retry: RetryConfig,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    #[schemars(description = "Additional native request parameters for the selected protocol.")]
+    #[parameter(skip)]
+    pub extra_params: serde_json::Map<String, serde_json::Value>,
 }
 
-fn typed_params<T: DeserializeOwned>(
-    path: &str,
-    adapter: &str,
-    config: &ModelGroupConfig,
-    allowed: &[&str],
-) -> Result<T, InferenceError> {
-    let mut value = serde_json::to_value(&config.settings).expect("model settings serialize");
-    let object = value.as_object_mut().expect("model settings are an object");
-    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-        return Err(InferenceError::ConfigError(format!(
-            "{path}.{key}: setting is not supported by adapter '{adapter}'"
-        )));
-    }
-    serde_json::from_value(value).map_err(|error| {
-        InferenceError::ConfigError(format!("{path}: invalid settings for '{adapter}': {error}"))
-    })
+#[derive(
+    Debug, Clone, Default, Deserialize, Serialize, JsonSchema, frona_derive::ParameterMetadata,
+)]
+#[parameter(crate = "crate")]
+#[serde(default, deny_unknown_fields)]
+pub struct AnthropicThinking {
+    #[serde(rename = "type")]
+    #[schemars(description = "'enabled' or 'disabled'.")]
+    pub thinking_type: String,
+    #[serde(default)]
+    #[schemars(description = "Token budget for thinking (required when type is 'enabled').")]
+    pub budget_tokens: Option<u64>,
 }
 
-pub(crate) fn compile_request(
-    path: &str,
-    config: &ModelGroupConfig,
-    connection: &ModelProviderConfig,
-) -> Result<ProviderModel, InferenceError> {
-    use crate::config::{AnthropicParams, GeminiParams, OllamaParams};
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug, Clone, Default, Deserialize, Serialize, JsonSchema, frona_derive::ParameterMetadata,
+)]
+#[parameter(crate = "crate")]
+pub struct OpenAICompatParams {
+    pub top_p: Option<f64>,
+    #[parameter(responses = false)]
+    pub min_p: Option<f64>,
+    #[parameter(responses = false)]
+    pub frequency_penalty: Option<f64>,
+    #[parameter(responses = false)]
+    pub presence_penalty: Option<f64>,
+    #[parameter(responses = false)]
+    pub seed: Option<i64>,
+    #[parameter(responses = "max_output_tokens")]
+    pub max_completion_tokens: Option<u64>,
+    #[schemars(description = "Reasoning effort level (e.g. 'low', 'medium', 'high').")]
+    #[parameter(responses = "reasoning.effort")]
+    pub reasoning_effort: Option<String>,
+    #[parameter(responses = false)]
+    pub logprobs: Option<bool>,
+    pub top_logprobs: Option<u64>,
+    #[parameter(responses = false)]
+    pub stop: Option<Vec<String>>,
+}
 
-    let resolved = crate::inference::provider::platform::ProviderPlatform::resolve(
-        &config.provider,
-        connection,
-    )?;
-    if resolved.brand == "azure" {
-        crate::inference::provider::adapter::azure::validate_deployment(&config.common.model)?;
-    }
-    let adapter = resolved.request_adapter_name();
-    let surface = config.api.unwrap_or(resolved.protocols[0]);
-    if !resolved.supports_model_protocol(&config.common.model, surface) {
-        return Err(unsupported_surface(path, adapter));
-    }
-    match adapter {
-        "bedrock" => Ok(ProviderModel::Bedrock {
-            params: typed_params::<crate::config::BedrockParams>(
-                path,
-                adapter,
-                config,
-                &["top_p", "stop_sequences"],
-            )?,
-        }),
-        "anthropic" => {
-            if surface != ApiSurface::AnthropicMessages {
-                return Err(unsupported_surface(path, adapter));
-            }
-            Ok(ProviderModel::Anthropic {
-                params: typed_params::<AnthropicParams>(
-                    path,
-                    adapter,
-                    config,
-                    &["thinking", "top_p", "top_k", "stop_sequences"],
-                )?,
-            })
-        }
-        "ollama" => {
-            if surface != ApiSurface::Ollama {
-                return Err(unsupported_surface(path, adapter));
-            }
-            Ok(ProviderModel::Ollama {
-                params: typed_params::<OllamaParams>(
-                    path,
-                    adapter,
-                    config,
-                    &[
-                        "think",
-                        "num_ctx",
-                        "num_predict",
-                        "num_batch",
-                        "num_keep",
-                        "num_thread",
-                        "num_gpu",
-                        "top_k",
-                        "top_p",
-                        "min_p",
-                        "repeat_penalty",
-                        "repeat_last_n",
-                        "frequency_penalty",
-                        "presence_penalty",
-                        "mirostat",
-                        "mirostat_eta",
-                        "mirostat_tau",
-                        "tfs_z",
-                        "seed",
-                        "stop",
-                        "use_mmap",
-                        "use_mlock",
-                    ],
-                )?,
-            })
-        }
-        "gemini" => {
-            if surface != ApiSurface::GoogleGenerateContent {
-                return Err(unsupported_surface(path, adapter));
-            }
-            Ok(ProviderModel::Gemini {
-                params: typed_params::<GeminiParams>(
-                    path,
-                    adapter,
-                    config,
-                    &[
-                        "thinking_config",
-                        "top_p",
-                        "top_k",
-                        "stop_sequences",
-                        "candidate_count",
-                    ],
-                )?,
-            })
-        }
-        "openai" => {
-            let api = crate::config::OpenAiApi::try_from(surface)
-                .map_err(|message| InferenceError::ConfigError(format!("{path}.api: {message}")))?;
-            Ok(ProviderModel::OpenAI {
-                api: Some(api),
-                params: openai_params(path, adapter, config)?,
-            })
-        }
-        name @ ("groq" | "openrouter" | "deepseek" | "xai" | "together" | "hyperbolic") => {
-            if surface != ApiSurface::Completions {
-                return Err(unsupported_surface(path, adapter));
-            }
-            let params = openai_params(path, adapter, config)?;
-            Ok(match name {
-                "groq" => ProviderModel::Groq { params },
-                "openrouter" => ProviderModel::OpenRouter { params },
-                "deepseek" => ProviderModel::DeepSeek { params },
-                "xai" => ProviderModel::XAI { params },
-                "together" => ProviderModel::Together { params },
-                _ => ProviderModel::Hyperbolic { params },
-            })
-        }
-        "generic" => {
-            let params = openai_params(path, adapter, config)?;
-            if surface != ApiSurface::Completions {
-                return Err(unsupported_surface(path, adapter));
-            }
-            Ok(ProviderModel::OpenAI {
-                api: Some(crate::config::OpenAiApi::ChatCompletions),
-                params,
-            })
-        }
-        other => {
-            if !config.settings_is_empty() {
-                let settings = serde_json::to_value(&config.settings).expect("settings serialize");
-                let field = settings
-                    .as_object()
-                    .expect("settings object")
-                    .keys()
-                    .next()
-                    .expect("nonempty settings");
-                return Err(InferenceError::ConfigError(format!(
-                    "{path}.{field}: setting is not supported by adapter '{other}'"
-                )));
-            }
-            Ok(ProviderModel::Custom {
-                name: other.to_string(),
-            })
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, frona_derive::ParameterMetadata)]
+#[parameter(crate = "crate")]
+#[serde(deny_unknown_fields)]
+pub struct GeminiThinkingConfig {
+    #[parameter(path = "thinkingBudget")]
+    pub thinking_budget: u64,
+    #[parameter(path = "includeThoughts")]
+    pub include_thoughts: Option<bool>,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug, Clone, Default, Deserialize, Serialize, JsonSchema, frona_derive::ParameterMetadata,
+)]
+#[parameter(crate = "crate")]
+pub struct AnthropicParams {
+    #[parameter(nested)]
+    pub thinking: Option<AnthropicThinking>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u64>,
+    pub stop_sequences: Option<Vec<String>>,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug, Clone, Default, Deserialize, Serialize, JsonSchema, frona_derive::ParameterMetadata,
+)]
+#[parameter(crate = "crate")]
+#[parameter(prefix = "options")]
+pub struct OllamaParams {
+    #[parameter(root)]
+    pub think: Option<bool>,
+    pub num_ctx: Option<u64>,
+    pub num_predict: Option<u64>,
+    pub num_batch: Option<u64>,
+    pub num_keep: Option<i64>,
+    pub num_thread: Option<u64>,
+    pub num_gpu: Option<u64>,
+    pub top_k: Option<u64>,
+    pub top_p: Option<f64>,
+    pub min_p: Option<f64>,
+    pub repeat_penalty: Option<f64>,
+    pub repeat_last_n: Option<i64>,
+    pub frequency_penalty: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub mirostat: Option<u64>,
+    pub mirostat_eta: Option<f64>,
+    pub mirostat_tau: Option<f64>,
+    pub tfs_z: Option<f64>,
+    pub seed: Option<i64>,
+    pub stop: Option<Vec<String>>,
+    pub use_mmap: Option<bool>,
+    pub use_mlock: Option<bool>,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug, Clone, Default, Deserialize, Serialize, JsonSchema, frona_derive::ParameterMetadata,
+)]
+#[parameter(crate = "crate")]
+#[parameter(prefix = "generationConfig")]
+pub struct GeminiParams {
+    #[parameter(path = "thinkingConfig", nested)]
+    pub thinking_config: Option<GeminiThinkingConfig>,
+    #[parameter(path = "topP")]
+    pub top_p: Option<f64>,
+    #[parameter(path = "topK")]
+    pub top_k: Option<u64>,
+    #[parameter(path = "stopSequences")]
+    pub stop_sequences: Option<Vec<String>>,
+    #[parameter(path = "candidateCount")]
+    pub candidate_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiApi {
+    #[default]
+    ChatCompletions,
+    Responses,
+}
+
+/// Stable request protocol names persisted in YAML and returned by authoring APIs.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash)]
+pub enum ApiSurface {
+    #[serde(
+        rename = "completions",
+        alias = "chat_completions",
+        alias = "openai-chat-completions"
+    )]
+    Completions,
+    #[serde(rename = "responses", alias = "openai-responses")]
+    Responses,
+    #[serde(rename = "anthropic-messages")]
+    AnthropicMessages,
+    #[serde(rename = "google-generate-content")]
+    GoogleGenerateContent,
+    #[serde(rename = "amazon-bedrock-converse")]
+    AmazonBedrockConverse,
+    #[serde(rename = "cohere-chat")]
+    CohereChat,
+    #[serde(rename = "ollama")]
+    Ollama,
+    #[serde(rename = "huggingface")]
+    HuggingFace,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdapterId {
+    Openai,
+    Anthropic,
+    Gemini,
+    Bedrock,
+    Cohere,
+    Ollama,
+    Huggingface,
+}
+
+impl AdapterId {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Openai => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Bedrock => "bedrock",
+            Self::Cohere => "cohere",
+            Self::Ollama => "ollama",
+            Self::Huggingface => "huggingface",
         }
     }
 }
 
-fn unsupported_surface(path: &str, adapter: &str) -> InferenceError {
-    InferenceError::ConfigError(format!(
-        "{path}.api: protocol is not supported by adapter '{adapter}'"
-    ))
+impl From<OpenAiApi> for ApiSurface {
+    fn from(value: OpenAiApi) -> Self {
+        match value {
+            OpenAiApi::ChatCompletions => Self::Completions,
+            OpenAiApi::Responses => Self::Responses,
+        }
+    }
 }
 
-fn openai_params(
-    path: &str,
-    adapter: &str,
-    config: &ModelGroupConfig,
-) -> Result<crate::config::OpenAICompatParams, InferenceError> {
-    typed_params(
-        path,
-        adapter,
-        config,
-        &[
-            "top_p",
-            "min_p",
-            "frequency_penalty",
-            "presence_penalty",
-            "seed",
-            "max_completion_tokens",
-            "reasoning_effort",
-            "logprobs",
-            "top_logprobs",
-            "stop",
-        ],
-    )
+impl TryFrom<ApiSurface> for OpenAiApi {
+    type Error = &'static str;
+
+    fn try_from(value: ApiSurface) -> Result<Self, Self::Error> {
+        match value {
+            ApiSurface::Completions => Ok(Self::ChatCompletions),
+            ApiSurface::Responses => Ok(Self::Responses),
+            _ => Err("protocol is not an OpenAI request surface"),
+        }
+    }
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "provider")]
+pub enum ProviderModel {
+    #[serde(rename = "bedrock")]
+    Bedrock {
+        #[serde(flatten)]
+        params: BedrockParams,
+    },
+    #[serde(rename = "anthropic")]
+    Anthropic {
+        #[serde(flatten)]
+        params: AnthropicParams,
+    },
+    #[serde(rename = "ollama")]
+    Ollama {
+        #[serde(flatten)]
+        params: OllamaParams,
+    },
+    #[serde(rename = "openai")]
+    OpenAI {
+        api: Option<OpenAiApi>,
+        #[serde(flatten)]
+        params: OpenAICompatParams,
+    },
+    #[serde(rename = "groq")]
+    Groq {
+        #[serde(flatten)]
+        params: OpenAICompatParams,
+    },
+    #[serde(rename = "openrouter")]
+    OpenRouter {
+        #[serde(flatten)]
+        params: OpenAICompatParams,
+    },
+    #[serde(rename = "deepseek")]
+    DeepSeek {
+        #[serde(flatten)]
+        params: OpenAICompatParams,
+    },
+    #[serde(rename = "xai")]
+    XAI {
+        #[serde(flatten)]
+        params: OpenAICompatParams,
+    },
+    #[serde(rename = "together")]
+    Together {
+        #[serde(flatten)]
+        params: OpenAICompatParams,
+    },
+    #[serde(rename = "hyperbolic")]
+    Hyperbolic {
+        #[serde(flatten)]
+        params: OpenAICompatParams,
+    },
+    #[serde(rename = "gemini")]
+    Gemini {
+        #[serde(flatten)]
+        params: GeminiParams,
+    },
+    #[serde(rename = "generic")]
+    #[default]
+    Generic,
+    #[serde(skip)]
+    #[schemars(skip)]
+    Custom { name: String },
+}
+
+impl From<&str> for ProviderModel {
+    fn from(name: &str) -> Self {
+        Self::from_name(name)
+    }
+}
+
+impl From<String> for ProviderModel {
+    fn from(name: String) -> Self {
+        Self::from_name(&name)
+    }
+}
+
+impl ProviderModel {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "bedrock" => Self::Bedrock {
+                params: Default::default(),
+            },
+            "anthropic" => Self::Anthropic {
+                params: Default::default(),
+            },
+            "ollama" => Self::Ollama {
+                params: Default::default(),
+            },
+            "openai" => Self::OpenAI {
+                api: None,
+                params: Default::default(),
+            },
+            "groq" => Self::Groq {
+                params: Default::default(),
+            },
+            "openrouter" => Self::OpenRouter {
+                params: Default::default(),
+            },
+            "deepseek" => Self::DeepSeek {
+                params: Default::default(),
+            },
+            "xai" => Self::XAI {
+                params: Default::default(),
+            },
+            "together" => Self::Together {
+                params: Default::default(),
+            },
+            "hyperbolic" => Self::Hyperbolic {
+                params: Default::default(),
+            },
+            "gemini" => Self::Gemini {
+                params: Default::default(),
+            },
+            "generic" => Self::Generic,
+            name => Self::Custom {
+                name: name.to_string(),
+            },
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Bedrock { .. } => "bedrock",
+            Self::Anthropic { .. } => "anthropic",
+            Self::Ollama { .. } => "ollama",
+            Self::OpenAI { .. } => "openai",
+            Self::Groq { .. } => "groq",
+            Self::OpenRouter { .. } => "openrouter",
+            Self::DeepSeek { .. } => "deepseek",
+            Self::XAI { .. } => "xai",
+            Self::Together { .. } => "together",
+            Self::Hyperbolic { .. } => "hyperbolic",
+            Self::Gemini { .. } => "gemini",
+            Self::Generic => "generic",
+            Self::Custom { name } => name,
+        }
+    }
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(
+    Debug, Clone, Default, Deserialize, Serialize, JsonSchema, frona_derive::ParameterMetadata,
+)]
+#[parameter(crate = "crate")]
+#[serde(default, deny_unknown_fields)]
+#[parameter(prefix = "inferenceConfig")]
+pub struct BedrockParams {
+    #[parameter(path = "topP")]
+    pub top_p: Option<f64>,
+    #[parameter(path = "stopSequences")]
+    pub stop_sequences: Option<Vec<String>>,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(default)]
+pub struct ModelSettings {
+    pub thinking: Option<AnthropicThinking>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u64>,
+    pub stop_sequences: Option<Vec<String>>,
+    pub think: Option<bool>,
+    pub num_ctx: Option<u64>,
+    pub num_predict: Option<u64>,
+    pub num_batch: Option<u64>,
+    pub num_keep: Option<i64>,
+    pub num_thread: Option<u64>,
+    pub num_gpu: Option<u64>,
+    pub min_p: Option<f64>,
+    pub repeat_penalty: Option<f64>,
+    pub repeat_last_n: Option<i64>,
+    pub frequency_penalty: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub mirostat: Option<u64>,
+    pub mirostat_eta: Option<f64>,
+    pub mirostat_tau: Option<f64>,
+    pub tfs_z: Option<f64>,
+    pub seed: Option<i64>,
+    pub stop: Option<Vec<String>>,
+    pub use_mmap: Option<bool>,
+    pub use_mlock: Option<bool>,
+    pub max_completion_tokens: Option<u64>,
+    pub reasoning_effort: Option<String>,
+    pub logprobs: Option<bool>,
+    pub top_logprobs: Option<u64>,
+    pub thinking_config: Option<GeminiThinkingConfig>,
+    pub candidate_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModelGroupConfig {
+    pub provider: Handle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ApiSurface>,
+    #[serde(flatten)]
+    pub common: CommonModelFields,
+    #[serde(flatten)]
+    pub settings: ModelSettings,
+}
+
+impl Default for ModelGroupConfig {
+    fn default() -> Self {
+        Self {
+            provider: Handle::const_validated("generic"),
+            api: None,
+            common: CommonModelFields::default(),
+            settings: ModelSettings::default(),
+        }
+    }
 }
 
 impl ModelGroupConfig {
-    fn settings_is_empty(&self) -> bool {
-        serde_json::to_value(&self.settings)
-            .expect("model settings serialize")
-            .as_object()
-            .is_none_or(serde_json::Map::is_empty)
+    pub fn common(&self) -> &CommonModelFields {
+        &self.common
+    }
+
+    pub fn provider_name(&self) -> &str {
+        self.provider.as_str()
     }
 }
 
-impl ModelRegistryConfig {
-    /// Validate authoring input without creating runtime provider clients.
-    pub fn validate_model_groups(&self) -> Result<(), InferenceError> {
-        for (name, config) in &self.models {
-            self.compile_ref(&format!("models.{name}"), config)?;
-            for (index, fallback) in config.common.fallbacks.iter().enumerate() {
-                self.compile_ref(&format!("models.{name}.fallbacks.{index}"), fallback)?;
-            }
-        }
-        Ok(())
-    }
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(default)]
+pub struct ModelProviderConfig {
+    #[schemars(description = "API key for this provider. Supports ${ENV_VAR} references.")]
+    pub api_key: Option<String>,
+    #[schemars(description = "Custom base URL for this provider's API.")]
+    pub base_url: Option<String>,
+    #[serde(
+        default = "serde_aux::prelude::bool_true",
+        deserialize_with = "deserialize_bool_from_anything"
+    )]
+    #[schemars(description = "Whether this provider is enabled.")]
+    pub enabled: bool,
+    #[schemars(description = "Provider brand. Legacy entries infer it from the map key.")]
+    pub provider: Option<String>,
+    #[schemars(description = "Compiled logical adapter used for dynamic or direct-YAML brands.")]
+    pub adapter: Option<AdapterId>,
+    pub aws_profile: Option<String>,
+    pub aws_region: Option<String>,
+    pub azure_credential: Option<String>,
+    #[serde(flatten)]
+    pub attributes: serde_json::Map<String, serde_json::Value>,
+}
 
-    pub fn empty() -> Self {
+impl std::fmt::Debug for ModelProviderConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ModelProviderConfig")
+            .field("provider", &self.provider)
+            .field("adapter", &self.adapter)
+            .field("enabled", &self.enabled)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for ModelProviderConfig {
+    fn default() -> Self {
         Self {
-            providers: HashMap::new(),
-            models: HashMap::new(),
-            skip_auto_discover: true,
+            api_key: None,
+            base_url: None,
+            enabled: true,
+            provider: None,
+            adapter: None,
+            aws_profile: None,
+            aws_region: None,
+            azure_credential: None,
+            attributes: serde_json::Map::new(),
         }
     }
+}
 
-    pub fn auto_discover() -> Self {
-        let mut providers = HashMap::new();
-        let known = [
-            ("openai", "OPENAI_API_KEY"),
-            ("anthropic", "ANTHROPIC_API_KEY"),
-            ("groq", "GROQ_API_KEY"),
-            ("openrouter", "OPENROUTER_API_KEY"),
-            ("deepseek", "DEEPSEEK_API_KEY"),
-            ("gemini", "GEMINI_API_KEY"),
-            ("cohere", "COHERE_API_KEY"),
-            ("mistral", "MISTRAL_API_KEY"),
-            ("perplexity", "PERPLEXITY_API_KEY"),
-            ("together", "TOGETHER_API_KEY"),
-            ("xai", "XAI_API_KEY"),
-            ("hyperbolic", "HYPERBOLIC_API_KEY"),
-            ("moonshot", "MOONSHOT_API_KEY"),
-            ("mira", "MIRA_API_KEY"),
-            ("galadriel", "GALADRIEL_API_KEY"),
-            ("huggingface", "HUGGINGFACE_API_KEY"),
-        ];
-        for (name, env_var) in known {
-            if std::env::var(env_var).is_ok() {
-                providers.insert(
-                    Handle::try_new(name).expect("built-in provider handle"),
-                    ModelProviderConfig {
-                        api_key: Some(format!("${{{env_var}}}")),
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-        if let Ok(url) = std::env::var("OLLAMA_API_BASE_URL") {
-            providers.insert(
-                Handle::const_validated("ollama"),
-                ModelProviderConfig {
-                    base_url: Some(url),
-                    ..Default::default()
-                },
-            );
-        }
-        let inference = InferenceConfig::default();
-        let models = build_default_model_groups(&providers, &inference);
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(default)]
+pub struct InferenceConfig {
+    #[schemars(description = "Maximum number of tool-use turns per inference loop.")]
+    pub max_tool_turns: usize,
+    #[schemars(
+        description = "Maximum concurrent tool calls per response. Defaults to available CPUs clamped to 2–8. Set to 1 for sequential execution."
+    )]
+    pub max_concurrent_tool_calls: std::num::NonZeroUsize,
+    #[schemars(
+        description = "Milliseconds to wait for remaining tool calls after the first result in a batch. A lone call waits until completion or steering."
+    )]
+    #[serde(alias = "tool_max_wait_ms")]
+    pub tool_batch_grace_ms: u64,
+    #[schemars(description = "Default max tokens when not specified by model group.")]
+    pub default_max_tokens: u64,
+    #[schemars(description = "Percentage of context window usage that triggers compaction.")]
+    pub compaction_trigger_pct: usize,
+    #[schemars(description = "Percentage of history to keep after truncation.")]
+    pub history_truncation_pct: usize,
+}
+
+impl Default for InferenceConfig {
+    fn default() -> Self {
         Self {
-            providers,
-            models,
-            skip_auto_discover: false,
+            max_tool_turns: 200,
+            max_concurrent_tool_calls: default_tool_concurrency(),
+            tool_batch_grace_ms: 30_000,
+            default_max_tokens: 8192,
+            compaction_trigger_pct: 80,
+            history_truncation_pct: 90,
         }
-    }
-
-    pub fn merge_with_auto_discovered(&mut self) {
-        if self.skip_auto_discover {
-            return;
-        }
-        for (handle, provider) in Self::auto_discover().providers {
-            self.providers.entry(handle).or_insert(provider);
-        }
-    }
-
-    pub fn parse_model_groups(
-        &self,
-        inference: &InferenceConfig,
-        providers: Arc<HashMap<String, Arc<dyn ModelProvider>>>,
-    ) -> Result<HashMap<String, ModelGroup>, InferenceError> {
-        self.parse_model_groups_with_catalog(
-            inference,
-            &frona_model_catalog::ModelCatalogSnapshot::empty(),
-            providers,
-        )
-    }
-
-    /// Resolve budgeting from an optional local snapshot without changing
-    /// protocol selection or materializing inferred settings in configuration.
-    pub fn parse_model_groups_with_catalog(
-        &self,
-        inference: &InferenceConfig,
-        catalog: &frona_model_catalog::ModelCatalogSnapshot,
-        providers: Arc<HashMap<String, Arc<dyn ModelProvider>>>,
-    ) -> Result<HashMap<String, ModelGroup>, InferenceError> {
-        let mut groups = HashMap::new();
-        for (name, config) in &self.models {
-            let main = self.compile_ref(&format!("models.{name}"), config)?;
-            let fallbacks = config
-                .common
-                .fallbacks
-                .iter()
-                .enumerate()
-                .map(|(index, fallback)| {
-                    self.compile_ref(&format!("models.{name}.fallbacks.{index}"), fallback)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let context_window = match config.common.context_window {
-                Some(window) => window,
-                None => {
-                    let connection =
-                        crate::inference::provider::platform::ProviderPlatform::resolve(
-                            &config.provider,
-                            &self.providers[&config.provider],
-                        )?;
-                    catalog
-                        .lookup_for_provider(&connection.brand, &config.common.model)
-                        .and_then(|entry| entry.max_input_tokens())
-                        .and_then(|limit| usize::try_from(limit).ok())
-                        .unwrap_or(crate::inference::context::DEFAULT_CONTEXT_WINDOW)
-                }
-            };
-            groups.insert(
-                name.clone(),
-                ModelGroup {
-                    providers: providers.clone(),
-                    name: name.clone(),
-                    main,
-                    fallbacks,
-                    max_tokens: config.common.max_tokens,
-                    temperature: config.common.temperature,
-                    context_window,
-                    retry: config.common.retry.clone(),
-                    inference: inference.clone(),
-                },
-            );
-        }
-        Ok(groups)
-    }
-
-    fn compile_ref(
-        &self,
-        path: &str,
-        config: &ModelGroupConfig,
-    ) -> Result<ModelConfig, InferenceError> {
-        let connection = self.providers.get(&config.provider).ok_or_else(|| {
-            InferenceError::ConfigError(format!(
-                "{path}.provider: provider '{}' is not configured",
-                config.provider
-            ))
-        })?;
-        let model = ModelConfig {
-            catalog_provider: crate::inference::provider::platform::ProviderPlatform::resolve(
-                &config.provider,
-                connection,
-            )?
-            .brand,
-            request_settings: crate::inference::provider::ModelRequestSettings {
-                max_tokens: config.common.max_tokens,
-                temperature: config.common.temperature,
-                extra_params: config.common.extra_params.clone(),
-            },
-            provider_handle: config.provider.clone(),
-            model_id: config.common.model.clone(),
-            provider: compile_request(path, config, connection)?,
-        };
-        crate::inference::protocol::parameters::WireParameters::prepare_named(
-            &model, None, None, false, path,
-        )?;
-        Ok(model)
-    }
-
-    pub fn parameter_overrides(
-        &self,
-    ) -> Result<Vec<crate::inference::protocol::parameters::ParameterOverride>, InferenceError>
-    {
-        let mut warnings = Vec::new();
-        for (name, group) in &self.models {
-            for (path, config) in std::iter::once((format!("models.{name}"), group)).chain(
-                group
-                    .common
-                    .fallbacks
-                    .iter()
-                    .enumerate()
-                    .map(|(index, fallback)| {
-                        (format!("models.{name}.fallbacks.{index}"), fallback)
-                    }),
-            ) {
-                let model = self.compile_ref(&path, config)?;
-                warnings.extend(
-                    crate::inference::protocol::parameters::WireParameters::prepare_named(
-                        &model, None, None, false, &path,
-                    )?
-                    .overrides,
-                );
-            }
-        }
-        warnings.sort_by(|a, b| a.config_path.cmp(&b.config_path));
-        Ok(warnings)
     }
 }
 
-fn default_model_for_provider(provider: &str) -> &str {
-    match provider {
-        "anthropic" => "claude-haiku-4-5",
-        "openai" => "gpt-4o",
-        "groq" => "llama-3.3-70b-versatile",
-        "deepseek" => "deepseek-chat",
-        "gemini" => "gemini-2.0-flash",
-        "mistral" => "mistral-large-latest",
-        "cohere" => "command-r-plus",
-        "xai" => "grok-2-latest",
-        "ollama" => "qwen3-vl:32b",
-        _ => "default",
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialMethod {
+    ApiKey,
+    Oauth,
+    Aws,
+    AzureEntra,
+    Anonymous,
+}
+
+impl CredentialMethod {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ApiKey => "api_key",
+            Self::Oauth => "oauth",
+            Self::Aws => "aws",
+            Self::AzureEntra => "azure_entra",
+            Self::Anonymous => "anonymous",
+        }
     }
 }
 
-fn build_default_model_config(provider: &Handle, model: &str, max_tokens: u64) -> ModelGroupConfig {
-    ModelGroupConfig {
-        provider: provider.clone(),
-        api: None,
-        common: CommonModelFields {
-            model: model.to_string(),
-            max_tokens: Some(max_tokens),
-            ..Default::default()
-        },
-        settings: Default::default(),
-    }
-}
-
-fn build_default_model_groups(
-    providers: &HashMap<Handle, ModelProviderConfig>,
-    inference: &InferenceConfig,
-) -> HashMap<String, ModelGroupConfig> {
-    let mut models = HashMap::new();
-    if let Some((provider, _)) = providers.iter().next() {
-        models.insert(
-            "primary".to_string(),
-            build_default_model_config(
-                provider,
-                default_model_for_provider(provider.as_str()),
-                inference.default_max_tokens,
-            ),
-        );
-    }
-    models
+/// Tool work is commonly I/O-bound: allow overlap even on one CPU, but cap the
+/// default fan-out on large hosts. Explicit configuration may exceed this cap.
+pub fn default_tool_concurrency() -> std::num::NonZeroUsize {
+    std::num::NonZeroUsize::new(
+        std::thread::available_parallelism()
+            .map_or(2, |cpus| cpus.get())
+            .clamp(2, 8),
+    )
+    .unwrap()
 }

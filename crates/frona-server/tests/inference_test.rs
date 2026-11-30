@@ -27,7 +27,7 @@ async fn streaming_failure_reports_retries_and_fallback_context() {
     let (events, _, _) = test_event_sender().await;
     let error = group
         .stream_inference(
-            frona_harness::inference::ModelRequest {
+            frona_harness::inference::GroupRequest {
                 input_token_estimate: None,
                 system_prompt: "system",
                 history: vec![RigMessage::user("hi")],
@@ -38,8 +38,10 @@ async fn streaming_failure_reports_retries_and_fallback_context() {
                 overrides: Default::default(),
             },
             &events,
-            frona_harness::ExecutionControl::new(&frona_harness::DefaultBudget::default())
-                .with_cancellation(&CancellationToken::new()),
+            frona_harness::harness::execution::ExecutionControl::new(
+                &frona_harness::harness::budget::DefaultBudget::default(),
+            )
+            .with_cancellation(&CancellationToken::new()),
             &mut String::new(),
         )
         .await
@@ -74,7 +76,7 @@ async fn streaming_skips_unavailable_primary_and_uses_fallback_without_catalogs(
         ..group
     }
     .stream_inference(
-        frona_harness::inference::ModelRequest {
+        frona_harness::inference::GroupRequest {
             input_token_estimate: None,
             system_prompt: "system",
             history: vec![RigMessage::user("hi")],
@@ -85,8 +87,10 @@ async fn streaming_skips_unavailable_primary_and_uses_fallback_without_catalogs(
             overrides: Default::default(),
         },
         &events,
-        frona_harness::ExecutionControl::new(&frona_harness::DefaultBudget::default())
-            .with_cancellation(&CancellationToken::new()),
+        frona_harness::harness::execution::ExecutionControl::new(
+            &frona_harness::harness::budget::DefaultBudget::default(),
+        )
+        .with_cancellation(&CancellationToken::new()),
         &mut text,
     )
     .await
@@ -1607,7 +1611,7 @@ async fn tool_instructions_leave_system_stable_and_replay_the_exact_live_tail() 
     helpers::provider::invoke(
         provider.clone(),
         &group.main,
-        frona_harness::ModelRequest {
+        frona_harness::inference::ModelRequest {
             system: "standing system".into(),
             messages: replay_request,
             tools: provider.tool_histories()[1].clone(),
@@ -1637,11 +1641,11 @@ async fn persistent_calls_share_admission_and_report_each_proposal() {
     use frona::inference::InferenceRequest;
     use frona::inference::RuntimeControls;
     use frona::inference::inference;
-    use frona_harness::BudgetLimits;
-    use frona_harness::DefaultBudget;
-    use frona_harness::ExecutionStop;
-    use frona_harness::FailureKind;
-    use frona_harness::RunOutcome;
+    use frona_harness::harness::budget::BudgetLimits;
+    use frona_harness::harness::budget::DefaultBudget;
+    use frona_harness::harness::execution::ExecutionStop;
+    use frona_harness::harness::report::FailureKind;
+    use frona_harness::harness::report::RunOutcome;
     for (model_limit, tool_limit, token_limit, expected_models, expected_tools) in [
         (Some(0), None, None, 0, 0),
         (None, Some(1), None, 1, 1),
@@ -1778,10 +1782,10 @@ async fn unexpected_submit_is_paired_without_acceptance_or_tool_allowance() {
     use frona::inference::InferenceRequest;
     use frona::inference::RuntimeControls;
     use frona::inference::inference;
-    use frona_harness::ActionKind;
-    use frona_harness::ActionOutcome;
-    use frona_harness::BudgetLimits;
-    use frona_harness::DefaultBudget;
+    use frona_harness::conversation::ActionKind;
+    use frona_harness::harness::budget::BudgetLimits;
+    use frona_harness::harness::budget::DefaultBudget;
+    use frona_harness::harness::report::ActionOutcome;
     for mixed in [false, true] {
         let mut calls = vec![(
             "submit-id".into(),
@@ -1886,6 +1890,7 @@ async fn poll_build(approval: bool) {
             if self.1 {
                 return Ok(
                     ToolOutput::text("Deploy?").with_hitl(frona::inference::Hitl {
+                        request_id: None,
                         prompt: "Deploy?".into(),
                         url: String::new(),
                         request: frona::inference::HitlRequest::Question {
@@ -1943,15 +1948,15 @@ async fn poll_build(approval: bool) {
         ]));
         let mut group = test_model_group();
         group.providers = test_providers("mock", provider.clone());
-        group.inference.tool_max_wait_ms = if phase == 2 { 10000 } else { 1 };
         if phase == 2 {
             build.0.notify_one();
         }
         let controls = frona::inference::RuntimeControls::default();
+        if phase < 2 {
+            controls.steering_token().cancel();
+        }
         if phase == 1 {
             tools = AgentToolRegistry::empty();
-            controls.steering_token().cancel();
-            group.inference.tool_max_wait_ms = 60_000;
         }
         let outcome = frona::inference::tool_loop::run_tool_loop_controlled(
             &group,

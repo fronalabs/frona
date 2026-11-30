@@ -5,12 +5,10 @@ use crate::{
     core::{Handle, config::ModelProviderConfig},
     inference::{credential::store::ProviderCredentials, provider::build_provider},
 };
-use frona_harness::{
+use frona_harness::inference::{
     config::{ApiSurface, CredentialMethod, ProviderModel},
-    inference::{
-        error::InferenceError,
-        provider::{InferenceCounter, ModelConfig, ModelProvider, ProviderConnection},
-    },
+    error::InferenceError,
+    provider::{InferenceCounter, ModelConfig, ModelProvider, ProviderConnection},
 };
 
 type EnvironmentLookup = dyn Fn(&str) -> Option<String> + Send + Sync;
@@ -567,7 +565,7 @@ mod tests {
         use frona_harness::inference::observation::{
             AttemptObservation, InferenceObserver, ObservationError, Observations,
         };
-        use frona_harness::inference::{ModelGroup, ModelRequest, RequestOverrides};
+        use frona_harness::inference::{GroupRequest, ModelGroup, RequestOverrides};
         use serde_json::json;
         use std::sync::atomic::{AtomicBool, Ordering};
         use wiremock::{
@@ -687,7 +685,7 @@ mod tests {
                 max_tokens: Some(100),
                 temperature: None,
                 context_window: 4096,
-                retry: frona_harness::config::RetryConfig {
+                retry: frona_harness::inference::config::RetryConfig {
                     max_retries: 1,
                     initial_backoff_ms: 0,
                     max_backoff_ms: 0,
@@ -704,7 +702,7 @@ mod tests {
                 changed: AtomicBool::new(false),
             };
             let result = group
-                .inference(ModelRequest {
+                .inference(GroupRequest {
                     system_prompt: "system",
                     history: vec![rig_core::message::Message::user("answer")],
                     tools: vec![],
@@ -738,7 +736,10 @@ mod tests {
     #[tokio::test]
     async fn managed_structured_attempts_preserve_response_and_charge_before_validation() {
         use frona_harness::inference::{observation::Observations, provider::RigModelAdapter};
-        use frona_harness::{DefaultBudget, ExecutionControl, ModelAdapter, ModelRequest};
+        use frona_harness::{
+            harness::{budget::DefaultBudget, execution::ExecutionControl},
+            inference::{ModelAdapter, ModelRequest},
+        };
         use rig_core::message::Message;
         use serde_json::json;
         use wiremock::{
@@ -866,7 +867,11 @@ mod tests {
     async fn admitted_attempt_refreshes_selected_identity_and_denial_does_not_resolve() {
         use frona_harness::inference::{observation::Observations, provider::RigModelAdapter};
         use frona_harness::{
-            BudgetLimits, DefaultBudget, ExecutionControl, ModelAdapter, ModelRequest,
+            harness::{
+                budget::{BudgetLimits, DefaultBudget},
+                execution::ExecutionControl,
+            },
+            inference::{ModelAdapter, ModelRequest},
         };
         use serde_json::json;
         use wiremock::{
@@ -957,7 +962,9 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            InferenceError::Stop(frona_harness::ExecutionStop::BudgetExhausted(_))
+            InferenceError::Stop(
+                frona_harness::harness::execution::ExecutionStop::BudgetExhausted(_)
+            )
         ));
         assert_eq!(denied.snapshot().model_attempts, 0);
         // With admission allowed the same prepared adapter observes deletion.
@@ -1116,7 +1123,7 @@ mod tests {
         chat::broadcast::BroadcastService, credential::managed::Candidate,
         inference::credential::store::CredentialBinding,
     };
-    use frona_harness::config::AdapterId;
+    use frona_harness::inference::config::AdapterId;
 
     struct ResponsesOnly;
 
@@ -1213,7 +1220,7 @@ mod tests {
             catalog_provider: String::new(),
             provider_handle: crate::core::Handle::const_validated("openai").into(),
             model_id: "test".into(),
-            provider: frona_harness::config::ProviderModel::from_name("openai"),
+            provider: frona_harness::inference::config::ProviderModel::from_name("openai"),
             request_settings: Default::default(),
         };
         assert!(
@@ -1239,7 +1246,7 @@ mod tests {
         );
         let mut responses = completions.clone();
         responses.provider = ProviderModel::OpenAI {
-            api: Some(frona_harness::config::OpenAiApi::Responses),
+            api: Some(frona_harness::inference::config::OpenAiApi::Responses),
             params: Default::default(),
         };
         assert!(
@@ -1316,7 +1323,7 @@ mod tests {
             let output = crate::provider_fixture::invoke(
                 provider.clone(),
                 &model,
-                frona_harness::ModelRequest {
+                frona_harness::inference::ModelRequest {
                     system: ("test").into(),
                     messages: vec![],
                     tools: vec![],
@@ -1650,7 +1657,7 @@ mod tests {
             catalog_provider: String::new(),
             provider_handle: crate::core::Handle::const_validated("openai").into(),
             model_id: "test".into(),
-            provider: frona_harness::config::ProviderModel::from_name("openai"),
+            provider: frona_harness::inference::config::ProviderModel::from_name("openai"),
             request_settings: Default::default(),
         };
         assert!(provider.ensure_usable(&model).await.is_err());

@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, State},
     routing::{delete, get, post},
 };
-use frona_harness::config::CredentialMethod;
+use frona_harness::inference::config::CredentialMethod;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;

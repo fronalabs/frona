@@ -5,7 +5,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::ToolError;
 use crate::inference::{observation::Observations, provider::StreamToken};
-use crate::{ExecutionControl, ExecutionStop, Model, ModelOutput, ModelRequest};
+use crate::{
+    harness::execution::{ExecutionControl, ExecutionStop},
+    inference::{Model, ModelOutput, ModelRequest},
+};
 
 /// Call-local information with no persistent identity or services. Dispatch
 /// attaches the caller's budget; nested model work never creates a new allowance.
@@ -17,6 +20,7 @@ pub struct ToolContext<'a> {
     pub call_id: Option<String>,
     pub cancellation: CancellationToken,
     execution: Option<ExecutionControl<'a>>,
+    pub(crate) slot: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
 impl std::fmt::Debug for ToolContext<'_> {
@@ -30,7 +34,7 @@ impl std::fmt::Debug for ToolContext<'_> {
 }
 
 impl<'a> ToolContext<'a> {
-    pub fn action_position(&self) -> Option<crate::ActionPosition> {
+    pub fn action_position(&self) -> Option<crate::harness::report::ActionPosition> {
         self.execution
             .and_then(|execution| execution.action_position())
     }
@@ -50,6 +54,7 @@ impl<'a> ToolContext<'a> {
             call_id: Some(call_id),
             cancellation: execution.cancellation_token().unwrap_or_default(),
             execution: Some(execution),
+            ..Default::default()
         }
     }
 

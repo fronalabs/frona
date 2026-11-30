@@ -3,8 +3,10 @@
 
 use super::InferenceResponse;
 use crate::core::error::AppError;
-use frona_harness::{
-    Budget, DefaultBudget, ExecutionControl, FailureKind, ReportHandle, RunOutcome,
+use frona_harness::harness::{
+    budget::{Budget, DefaultBudget},
+    execution::ExecutionControl,
+    report::{FailureKind, ReportHandle, RunOutcome},
 };
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -106,6 +108,6 @@ fn incomplete(kind: FailureKind, message: impl Into<String>) -> RunOutcome {
 /// Classify failure of a required canonical write, never ordinary tool I/O or reads.
 pub(crate) fn required_write_error(error: AppError) -> AppError {
     AppError::Inference(Box::new(frona_harness::inference::InferenceError::Stop(
-        frona_harness::ExecutionStop::Storage(Box::new(error)),
+        frona_harness::harness::execution::ExecutionStop::Storage(Box::new(error)),
     )))
 }

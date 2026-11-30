@@ -2,14 +2,15 @@
 //!
 //! Registration never executes a tool. Dispatch shares the run's conversation,
 //! admission and recovery state; filesystem operations leave authorization to
-//! the caller. Common tool types are also available at the crate root.
+//! the caller.
 
 pub(crate) mod annotated;
 mod context;
-mod dispatch;
+mod error;
 mod executions;
 pub use executions::{
-    ManagedToolCall, ManagedToolControl, ToolExecutionError, ToolExecutions, ToolWait,
+    ManagedToolCall, ManagedToolControl, ToolBatchWait, ToolExecutionError, ToolExecutions,
+    ToolWait,
 };
 pub mod files;
 mod hook;
@@ -20,10 +21,14 @@ mod workspace;
 
 pub use annotated::IntoTool;
 pub use context::ToolContext;
-pub use dispatch::{RecoveryError, ToolDispatchError};
+pub use error::{RecoveryError, ToolDispatchError};
 pub use hook::{ToolCallHook, ToolDecision};
+pub(crate) use registry::SharedInstance;
 pub use registry::{ToolRegistrationError, ToolRegistry};
-pub use tool::{IntoToolOutput, Tool, ToolContent, ToolError, ToolFailure, ToolOutput, ToolResult};
+pub use tool::{
+    IntoToolOutcome, IntoToolOutput, Tool, ToolContent, ToolError, ToolFailure, ToolOutcome,
+    ToolOutput, ToolResult,
+};
 pub use typed::{ToolFuture, TypedTool, tool, tool_with_context};
 pub use workspace::workspace_read_tools;
 
@@ -32,7 +37,7 @@ pub use workspace::workspace_read_tools;
 /// A `ToolContext` parameter is injected automatically, at any position.
 ///
 /// ```
-/// use frona_harness::{tool, ToolContext, ToolError, ToolRegistry};
+/// use frona_harness::tools::{tool, ToolContext, ToolError, ToolRegistry};
 /// /// Add two integers.
 /// #[tool]
 /// async fn add(left: i64, right: i64, execution: ToolContext<'_>) -> Result<i64, ToolError> {
@@ -63,3 +68,10 @@ pub use workspace::workspace_read_tools;
 pub use frona_derive::tool;
 
 pub(crate) use hook::CallbackHook;
+
+#[doc(hidden)]
+pub mod __private {
+    pub use super::annotated::{AnnotatedFuture, AnnotatedTool};
+    pub use schemars;
+    pub use serde;
+}

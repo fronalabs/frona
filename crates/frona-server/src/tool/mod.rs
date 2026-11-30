@@ -331,7 +331,7 @@ pub trait AgentTool: Send + Sync {
         tool_name: &str,
         arguments: Value,
         ctx: &InferenceContext,
-        _control: &frona_harness::ToolContext<'_>,
+        _control: &frona_harness::tools::ToolContext<'_>,
     ) -> Result<ToolOutput, AppError> {
         self.execute(tool_name, arguments, ctx).await
     }

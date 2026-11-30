@@ -16,7 +16,6 @@ use rig_core::completion::request::ToolDefinition as RigToolDefinition;
 use rig_core::completion::{AssistantContent, Message as RigMessage};
 
 use crate::chat::message::models::{Message, MessageCommand, MessageRole};
-use crate::chat::message::repository::MessageRepository;
 use crate::chat::models::ChatSummary;
 use crate::chat::repository::ChatSummaryRepository;
 use crate::core::error::AppError;
@@ -27,7 +26,7 @@ use crate::db::repo::tool_calls::ToolCallRepository;
 use crate::inference::conversation::ModelConversationHistory;
 use crate::inference::usage::repository::InferenceUsageRepository;
 use crate::inference::usage::{CompactionTarget, InferenceKind, UsageContext, UsageService};
-use frona_harness::inference::compaction::summary_message;
+use frona_harness::conversation::compaction::summary_message;
 use frona_harness::inference::{
     ModelGroup,
     context::{InputTokenEstimate, estimate_message_tokens, estimate_tokens},
@@ -75,7 +74,7 @@ pub trait ChatSummarizer: Send + Sync {
     async fn summarize_controlled(
         &self,
         request: SummaryRequest<'_>,
-        execution: frona_harness::ExecutionControl<'_>,
+        execution: frona_harness::harness::execution::ExecutionControl<'_>,
     ) -> Result<String, AppError> {
         execution.check_cancellation()?;
         self.summarize(request).await
@@ -108,15 +107,18 @@ impl TextInferenceSummarizer {
 #[async_trait]
 impl ChatSummarizer for TextInferenceSummarizer {
     async fn summarize(&self, request: SummaryRequest<'_>) -> Result<String, AppError> {
-        let budget = frona_harness::DefaultBudget::default();
-        self.summarize_controlled(request, frona_harness::ExecutionControl::new(&budget))
-            .await
+        let budget = frona_harness::harness::budget::DefaultBudget::default();
+        self.summarize_controlled(
+            request,
+            frona_harness::harness::execution::ExecutionControl::new(&budget),
+        )
+        .await
     }
 
     async fn summarize_controlled(
         &self,
         request: SummaryRequest<'_>,
-        execution: frona_harness::ExecutionControl<'_>,
+        execution: frona_harness::harness::execution::ExecutionControl<'_>,
     ) -> Result<String, AppError> {
         let model_group = request.model_group;
         let usage_ctx = UsageContext::new(
@@ -131,7 +133,7 @@ impl ChatSummarizer for TextInferenceSummarizer {
         );
         let response = model_group
             .inference_preserving_history_controlled(
-                frona_harness::inference::ModelRequest {
+                frona_harness::inference::GroupRequest {
                     input_token_estimate: request.input_token_estimate,
                     system_prompt: request.system_prompt,
                     history: request.history,
@@ -294,7 +296,7 @@ impl ChatCompactor {
                 // Fetch only post-cutoff messages in SQL, not the whole history.
                 let messages = self
                     .message_repo
-                    .find_by_chat_id_after(chat_id, summary.compacted_until)
+                    .delivered_messages(chat_id, Some(summary.compacted_until))
                     .await?;
                 let agent_context = match &summary.agent_context_signature {
                     Some(signature) => {
@@ -311,7 +313,7 @@ impl ChatCompactor {
             None => Ok(LoadedConversation {
                 agent_context: None,
                 summary: None,
-                messages: self.message_repo.find_by_chat_id(chat_id).await?,
+                messages: self.message_repo.delivered_messages(chat_id, None).await?,
             }),
         }
     }
@@ -324,7 +326,7 @@ impl ChatCompactor {
         &self,
         chat_id: &str,
         context: CompactionContext<'_>,
-        execution: frona_harness::ExecutionControl<'_>,
+        execution: frona_harness::harness::execution::ExecutionControl<'_>,
     ) -> Result<CompactionOutcome, AppError> {
         execution.check_cancellation()?;
         let CompactionContext {
@@ -350,10 +352,10 @@ impl ChatCompactor {
         let mut live: Vec<Message> = match &existing {
             Some(s) => {
                 self.message_repo
-                    .find_by_chat_id_after(chat_id, s.compacted_until)
+                    .delivered_messages(chat_id, Some(s.compacted_until))
                     .await?
             }
-            None => self.message_repo.find_by_chat_id(chat_id).await?,
+            None => self.message_repo.delivered_messages(chat_id, None).await?,
         };
         let unchanged = |input_token_estimate| CompactionOutcome {
             compacted: false,
@@ -487,7 +489,7 @@ impl ChatCompactor {
         ensure_fits(system_tokens + protected_tokens, available)?;
 
         let target = available * COMPACT_TARGET_PCT / 100;
-        let mut keep_from_idx = frona_harness::inference::compaction::retained_suffix_start(
+        let mut keep_from_idx = frona_harness::conversation::compaction::retained_suffix_start(
             &costs,
             protected,
             system_tokens,

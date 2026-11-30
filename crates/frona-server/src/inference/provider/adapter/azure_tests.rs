@@ -15,9 +15,9 @@ use crate::{
         },
     },
 };
-use frona_harness::{
+use frona_harness::inference::{
     config::{ApiSurface, CredentialMethod, InferenceConfig, ModelGroupConfig},
-    inference::provider::ModelConfig,
+    provider::ModelConfig,
 };
 use rig_core::completion::{AssistantContent, Message, ToolDefinition};
 use serde_json::{Value, json};
@@ -104,7 +104,7 @@ async fn deployment_paths_api_key_and_native_parameters_survive_normal_stream_an
                 crate::provider_fixture::invoke(
                     provider.model.clone(),
                     &model,
-                    frona_harness::ModelRequest {
+                    frona_harness::inference::ModelRequest {
                         system: ("system").into(),
                         messages: vec![Message::user("hi")],
                         tools: tools(),
@@ -119,7 +119,7 @@ async fn deployment_paths_api_key_and_native_parameters_survive_normal_stream_an
                 crate::provider_fixture::invoke(
                     provider.model.clone(),
                     &model,
-                    frona_harness::ModelRequest {
+                    frona_harness::inference::ModelRequest {
                         system: ("system").into(),
                         messages: vec![Message::user("hi")],
                         tools: tools(),
@@ -207,7 +207,7 @@ async fn structured_calls_keep_custom_data_and_reject_envelope_overrides() {
     let value = crate::provider_fixture::invoke(
         provider.model.clone(),
         &model,
-        frona_harness::ModelRequest {
+        frona_harness::inference::ModelRequest {
             system: ("system").into(),
             messages: vec![Message::user("hi")],
             tools: vec![],
@@ -238,7 +238,7 @@ async fn structured_calls_keep_custom_data_and_reject_envelope_overrides() {
             crate::provider_fixture::invoke(
                 provider.model.clone(),
                 &model,
-                frona_harness::ModelRequest {
+                frona_harness::inference::ModelRequest {
                     system: ("system").into(),
                     messages: vec![Message::user("hi")],
                     tools: vec![],
@@ -285,7 +285,7 @@ async fn validation_proofs_bind_resource_and_api_version_without_activating_cred
             handle: handle.clone(),
             config: config.clone(),
             credential: CandidateCredential::New {
-                method: frona_harness::config::CredentialMethod::ApiKey,
+                method: frona_harness::inference::config::CredentialMethod::ApiKey,
                 document: crate::credential::managed::integration::static_secret::document(
                     "fixture-key".into(),
                 ),
@@ -325,7 +325,7 @@ async fn validation_proofs_bind_resource_and_api_version_without_activating_cred
                 handle,
                 config,
                 credential: CandidateCredential::New {
-                    method: frona_harness::config::CredentialMethod::ApiKey,
+                    method: frona_harness::inference::config::CredentialMethod::ApiKey,
                     document: crate::credential::managed::integration::static_secret::document(
                         "invalid".into()
                     )

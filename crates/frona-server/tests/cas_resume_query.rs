@@ -62,6 +62,7 @@ fn make_tool_call(id: &str, msg_id: &str, hitl_status: Option<ToolStatus>) -> To
         success: false,
         duration_ms: 0,
         hitl: hitl_status.map(|status| Hitl {
+            request_id: None,
             prompt: "?".into(),
             url: "/chats/c".into(),
             request: HitlRequest::Question { options: vec![] },

@@ -106,6 +106,7 @@ async fn find_pending_by_chat_id() {
     // Resolved HITL
     let mut te1 = test_tool_call("chat-1", "msg-1", 0, "tool_resolved");
     te1.hitl = Some(Hitl {
+        request_id: None,
         prompt: "Allow credential access?".into(),
         url: "/chats/chat-1".into(),
         request: HitlRequest::Credential {
@@ -121,6 +122,7 @@ async fn find_pending_by_chat_id() {
     // Pending HITL
     let mut te2 = test_tool_call("chat-1", "msg-1", 1, "tool_pending");
     te2.hitl = Some(Hitl {
+        request_id: None,
         prompt: "Allow credential access?".into(),
         url: "/chats/chat-1".into(),
         request: HitlRequest::Credential {
@@ -147,6 +149,7 @@ async fn find_pending_returns_none_when_all_resolved() {
 
     let mut te = test_tool_call("chat-1", "msg-1", 0, "tool_done");
     te.hitl = Some(Hitl {
+        request_id: None,
         prompt: "Allow credential access?".into(),
         url: "/chats/chat-1".into(),
         request: HitlRequest::Credential {

@@ -90,6 +90,7 @@ async fn tool_metadata_and_pending_human_input_survive_native_storage() {
         success: true,
         duration_ms: 0,
         hitl: Some(Hitl {
+            request_id: None,
             prompt: "Continue?".into(),
             url: String::new(),
             request: HitlRequest::Question {

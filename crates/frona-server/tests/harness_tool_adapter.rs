@@ -1,5 +1,8 @@
 use async_trait::async_trait;
-use frona_harness::{ExecutionStop, Tool, ToolContext, ToolError, ToolOutput};
+use frona_harness::{
+    harness::execution::ExecutionStop,
+    tools::{Tool, ToolContext, ToolError, ToolOutput},
+};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -113,7 +116,7 @@ async fn runtime_adapter_requires_explicit_context_and_preserves_output_for_mapp
             Box::new(owned),
             json!({}),
             ManagedToolControl {
-                budget: Arc::new(frona_harness::DefaultBudget::default()),
+                budget: Arc::new(frona_harness::harness::budget::DefaultBudget::default()),
                 cancellation: Default::default(),
                 report: None,
                 action: None,
@@ -123,6 +126,6 @@ async fn runtime_adapter_requires_explicit_context_and_preserves_output_for_mapp
     let result = manager.wait("server-call").await.unwrap();
     assert_eq!(
         result.as_ref().as_ref().unwrap(),
-        &ToolOutput::text("legacy text")
+        &frona_harness::tools::ToolOutcome::Finished(ToolOutput::text("legacy text"))
     );
 }

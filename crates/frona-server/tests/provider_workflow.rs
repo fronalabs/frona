@@ -23,9 +23,9 @@ use frona::{
         },
     },
 };
-use frona_harness::{
+use frona_harness::inference::{
     config::{ApiSurface, CredentialMethod},
-    inference::provider::InferenceCounter,
+    provider::InferenceCounter,
 };
 use frona_model_catalog::CatalogSources;
 use serde_json::{Value, json};
@@ -137,7 +137,7 @@ async fn infer(service: &ModelProviderService, expected: &str) {
     let usage = helpers::test_metrics_ctx();
     let context = helpers::test_usage_ctx();
     let frona_harness::inference::ModelResponse { content, usage } = group
-        .inference(frona_harness::inference::ModelRequest {
+        .inference(frona_harness::inference::GroupRequest {
             input_token_estimate: None,
             system_prompt: "fixture",
             history: vec![],

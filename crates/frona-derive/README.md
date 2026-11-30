@@ -5,7 +5,7 @@ Procedural macros used by Frona libraries and the Frona application.
 ## Annotated harness tools
 
 Applications embedding the harness should depend on `frona-harness = "0.1"` and
-import `frona_harness::tool`. The harness re-exports this crate's attribute macro
+import `frona_harness::tools::tool`. The harness re-exports this crate's attribute macro
 and supplies the runtime types that generated tools use.
 
 Annotate an async function with `#[tool]`, describe it with a Rust doc comment,

@@ -5,7 +5,7 @@ use crate::{
     model::Disposition,
     writeback::{PageEditMemoryOp, Writeback, WritebackInput, writeback_diff},
 };
-use frona_harness::{BudgetLimits, DefaultBudget};
+use frona_harness::harness::budget::{BudgetLimits, DefaultBudget};
 use serde_json::json;
 fn input() -> WritebackInput {
     WritebackInput {

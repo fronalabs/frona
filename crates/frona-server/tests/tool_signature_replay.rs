@@ -385,7 +385,7 @@ async fn reasoning_metadata_replays_through_native_anthropic_and_openai_requests
             helpers::provider::invoke(
                 group.providers["fixture"].clone(),
                 &model,
-                frona_harness::ModelRequest {
+                frona_harness::inference::ModelRequest {
                     system: ("system").into(),
                     messages: history,
                     tools: replay_tools(),
@@ -641,7 +641,7 @@ async fn assert_tool_call_replay_matches_live_request(dual_id: bool, snapshot: b
             helpers::provider::invoke(
                 group.providers["fixture"].clone(),
                 &group.main,
-                frona_harness::ModelRequest {
+                frona_harness::inference::ModelRequest {
                     system: ("system").into(),
                     messages: input,
                     tools: replay_tools(),

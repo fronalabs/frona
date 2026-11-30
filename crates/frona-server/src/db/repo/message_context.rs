@@ -59,7 +59,7 @@ impl SurrealRepo<Message> {
     }
 
     pub async fn clear_with_summary(&self, chat_id: &str) -> Result<(), AppError> {
-        self.db().query("BEGIN TRANSACTION; DELETE message WHERE chat_id = $chat; DELETE chat_summary WHERE chat_id = $chat; DELETE chat_follow_up WHERE chat_id = $chat AND delivered = true; UPDATE type::record('chat', $chat) UNSET agent_context_state; COMMIT TRANSACTION;")
+        self.db().query("BEGIN TRANSACTION; IF record::exists(type::record('chat_session',$chat)) { THROW 'Start a new chat to clear this conversation'; }; DELETE message WHERE chat_id = $chat; DELETE chat_summary WHERE chat_id = $chat; DELETE chat_follow_up WHERE chat_id = $chat AND delivered = true; UPDATE type::record('chat', $chat) UNSET agent_context_state; COMMIT TRANSACTION;")
             .bind(("chat", chat_id.to_owned())).await.map_err(db_error)?.check().map_err(db_error)?;
         Ok(())
     }

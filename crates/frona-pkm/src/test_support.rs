@@ -1,8 +1,11 @@
 //! Shared scripted transport for phase tests. Domain inputs remain with each phase.
 use async_trait::async_trait;
 use frona_harness::{
-    Capabilities, Harness, Model, ModelAdapter, ModelOutput, ModelRequest, UsageReport,
-    inference::{InferenceError, provider::StreamToken},
+    harness::Harness,
+    inference::{
+        Capabilities, InferenceError, Model, ModelAdapter, ModelOutput, ModelRequest, UsageReport,
+        provider::StreamToken,
+    },
 };
 use rig_core::completion::{
     AssistantContent,

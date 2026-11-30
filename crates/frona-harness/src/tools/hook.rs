@@ -27,8 +27,8 @@ pub trait ToolCallHook: Send {
     async fn after(
         &mut self,
         _call: &ToolCall,
-        _resolution: &crate::ActionResolution,
-    ) -> Result<(), crate::ExecutionStop> {
+        _resolution: &crate::conversation::ActionResolution,
+    ) -> Result<(), crate::harness::execution::ExecutionStop> {
         Ok(())
     }
 }

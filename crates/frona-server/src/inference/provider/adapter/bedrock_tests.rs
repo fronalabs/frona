@@ -44,7 +44,7 @@ async fn validation_proof_uses_the_exact_key_and_failed_candidates_never_stage()
             ..Default::default()
         },
         credential: CandidateCredential::New {
-            method: frona_harness::config::CredentialMethod::ApiKey,
+            method: frona_harness::inference::config::CredentialMethod::ApiKey,
             document: crate::credential::managed::integration::static_secret::document(key.into()),
         },
     };

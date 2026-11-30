@@ -30,6 +30,10 @@ pub enum BroadcastEventKind {
     NewNotification {
         notification: Notification,
     },
+    SessionChanged {
+        session: uuid::Uuid,
+        cursor: u64,
+    },
     ChatMessage {
         message: MessageResponse,
     },
@@ -91,7 +95,7 @@ pub struct BroadcastEvent {
     pub kind: BroadcastEventKind,
 }
 
-type SseSender = mpsc::UnboundedSender<Result<Event, Infallible>>;
+type SseSender = mpsc::Sender<Result<Event, Infallible>>;
 type SessionRegistry = Arc<RwLock<HashMap<String, Vec<SseSender>>>>;
 /// TTL cache that buffers SSE events after all of a user's senders disconnect.
 /// When the user reconnects, buffered events are drained into the new sender.
@@ -292,6 +296,10 @@ pub(crate) fn map_event_to_sse(event: &BroadcastEvent) -> Option<Event> {
                 serde_json::json!({ "chat_id": chat_id, "title": title }),
             ))
         }
+        BroadcastEventKind::SessionChanged { session, cursor } => Some(sse_event(
+            "session_changed",
+            serde_json::json!({ "chat_id": event.chat_id, "session_id":session,"cursor":cursor }),
+        )),
         BroadcastEventKind::ChatMessage { message } => {
             let chat_id = event.chat_id.as_deref().unwrap_or("");
             Some(sse_event(
@@ -387,49 +395,30 @@ impl BroadcastService {
         pending_events: PendingEventsCache,
     ) {
         while let Some(event) = rx.recv().await {
-            let registry = sessions.read().await;
+            // A full subscriber disconnects and reloads its durable chat snapshot.
+            let mut registry = sessions.write().await;
             if event.is_global {
-                for senders in registry.values() {
-                    for sender in senders {
-                        let _ = sender.send(Ok(event.sse.clone()));
-                    }
+                registry.retain(|_, senders| {
+                    senders.retain(|s| s.try_send(Ok(event.sse.clone())).is_ok());
+                    !senders.is_empty()
+                });
+                continue;
+            }
+            if let Some(senders) = registry.get_mut(&event.user_id) {
+                senders.retain(|s| s.try_send(Ok(event.sse.clone())).is_ok());
+                if !senders.is_empty() {
+                    continue;
                 }
-            } else if let Some(senders) = registry.get(&event.user_id) {
-                let mut dead_indices = Vec::new();
-                for (i, sender) in senders.iter().enumerate() {
-                    if sender.send(Ok(event.sse.clone())).is_err() {
-                        dead_indices.push(i);
-                    }
-                }
-                // Release the read guard before cleanup or another read. A
-                // queued session registration has writer priority in Tokio's
-                // RwLock; reacquiring a read while holding one would deadlock.
-                drop(registry);
-                if !dead_indices.is_empty() {
-                    let mut registry = sessions.write().await;
-                    if let Some(senders) = registry.get_mut(&event.user_id) {
-                        for i in dead_indices.into_iter().rev() {
-                            if i < senders.len() {
-                                senders.swap_remove(i);
-                            }
-                        }
-                        if senders.is_empty() {
-                            registry.remove(&event.user_id);
-                        }
-                    }
-                }
-                let has_live = {
-                    let reg = sessions.read().await;
-                    reg.get(&event.user_id).is_some_and(|s| !s.is_empty())
-                };
-                if !has_live {
-                    let buf = pending_events
-                        .get_with(event.user_id.clone(), || Arc::new(Mutex::new(Vec::new())));
-                    buf.lock().unwrap().push(event.sse);
-                }
-            } else {
-                if let Some(buf) = pending_events.get(&event.user_id) {
-                    buf.lock().unwrap().push(event.sse);
+                registry.remove(&event.user_id);
+                pending_events.get_with(event.user_id.clone(), || Arc::new(Mutex::new(Vec::new())));
+            }
+            if let Some(buf) = pending_events.get(&event.user_id) {
+                let mut pending = buf.lock().unwrap();
+                if pending.len() < 128 {
+                    pending.push(event.sse);
+                } else {
+                    pending.clear();
+                    pending_events.invalidate(&event.user_id);
                 }
             }
         }
@@ -464,12 +453,14 @@ impl BroadcastService {
     }
 
     pub async fn register_session(&self, user_id: &str, sender: SseSender) {
+        let mut registry = self.sessions.write().await;
         if let Some(buf) = self.pending_events.remove(user_id) {
             for event in buf.lock().unwrap().drain(..) {
-                let _ = sender.send(Ok(event));
+                if sender.try_send(Ok(event)).is_err() {
+                    return;
+                }
             }
         }
-        let mut registry = self.sessions.write().await;
         registry
             .entry(user_id.to_string())
             .or_default()
@@ -596,9 +587,27 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn slow_connection_disconnects_while_other_connections_receive_the_turn() {
+        let service = BroadcastService::new();
+        let (slow, mut behind) = mpsc::channel(1);
+        let (fast, mut current) = mpsc::channel(8);
+        service.register_session("user", slow).await;
+        service.register_session("user", fast).await;
+        let sender = service.create_event_sender("user", "chat", None);
+        for text in ["A", "C", "B"] {
+            sender.send(crate::inference::InferenceEvent {
+                kind: InferenceEventKind::Text(text.into()),
+            });
+            assert!(current.recv().await.is_some());
+        }
+        assert!(behind.recv().await.is_some());
+        assert!(behind.recv().await.is_none());
+    }
+
+    #[tokio::test]
     async fn registration_during_dispatch_does_not_stall_live_events() {
         let service = BroadcastService::new();
-        let (old_tx, mut old_rx) = mpsc::unbounded_channel();
+        let (old_tx, mut old_rx) = mpsc::channel(128);
         service.register_session("user", old_tx).await;
         let sender = service.create_event_sender("user", "chat", None);
 
@@ -608,7 +617,7 @@ mod tests {
             kind: InferenceEventKind::Text("first".into()),
         });
         tokio::task::yield_now().await;
-        let (new_tx, mut new_rx) = mpsc::unbounded_channel();
+        let (new_tx, mut new_rx) = mpsc::channel(128);
         let registration = service.register_session("user", new_tx);
         tokio::pin!(registration);
         assert!(futures::poll!(&mut registration).is_pending());

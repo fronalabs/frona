@@ -4,7 +4,7 @@ use crate::{
     Error,
     tools::{allowance::ResearchAllowance, entity},
 };
-use frona_harness::{ToolRegistry, tool};
+use frona_harness::tools::{ToolRegistry, tool};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -74,7 +74,7 @@ pub(super) fn registry(input: &PageAuthorInput) -> Result<ToolRegistry<'static>,
                         None => entity::missing(&args.path),
                     },
                 )
-                .map_err(frona_harness::ToolError::failed)
+                .map_err(frona_harness::tools::ToolError::failed)
             };
             async move { output }
         },

@@ -7,7 +7,10 @@ mod proposal;
 mod run;
 
 use crate::{Error, GraphSnapshot, Phase, ontology::Ontology};
-use frona_harness::{Harness, Run, Text};
+use frona_harness::{
+    harness::Harness,
+    turn::{Text, TurnBuilder},
+};
 pub use prompts::ClassifyPrompts;
 pub use proposal::{
     AttributeMapping, ClassChoice, Classification, EntityProposal, EntityShape, HasKeyMarker,
@@ -136,7 +139,7 @@ impl<'a> Classify<'a> {
     ) -> Result<ClassifyOutput, Error>
     where
         'a: 'run,
-        F: FnOnce(Run<'run, Text>) -> Run<'run, Text> + Send,
+        F: FnOnce(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send,
     {
         run::run(self, input, configure, None).await
     }
@@ -149,7 +152,7 @@ impl<'a> Classify<'a> {
     ) -> Result<ClassifyOutput, Error>
     where
         'a: 'run,
-        F: FnOnce(Run<'run, Text>) -> Run<'run, Text> + Send,
+        F: FnOnce(TurnBuilder<'run, Text>) -> TurnBuilder<'run, Text> + Send,
     {
         run::run(self, input, configure, Some(diagnostics)).await
     }

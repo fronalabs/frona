@@ -55,12 +55,69 @@ async fn patch_message(
     Ok(Json(updated))
 }
 
+fn request_id(headers: &axum::http::HeaderMap) -> Result<String, ApiError> {
+    match headers.get("idempotency-key") {
+        None => Ok(uuid::Uuid::now_v7().to_string()),
+        Some(value) => uuid::Uuid::try_parse_ascii(value.as_bytes())
+            .map(|id| id.to_string())
+            .map_err(|_| {
+                crate::core::error::AppError::Validation("Idempotency-Key must be a UUID".into())
+                    .into()
+            }),
+    }
+}
+
 async fn send_message(
     auth: AuthUser,
     State(state): State<AppState>,
     Path(chat_id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SendMessageRequest>,
 ) -> Result<Json<Vec<MessageResponse>>, ApiError> {
+    let chat = state.chat_service.get_chat(&auth.user_id, &chat_id).await?;
+    if state.harness.ordinary_session_chat(&chat).await? {
+        use crate::core::error::AppError;
+        let saved = state
+            .harness
+            .submit_chat_input(chat, request_id(&headers)?, None, req, true, None)
+            .await?;
+        let session = state
+            .harness
+            .open_chat_session(&auth.user_id, &chat_id)
+            .await?;
+        let turn = session
+            .turn(saved.id)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let outcome = turn
+            .wait_until_finished()
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        if let frona_harness::session::TurnState::Failed { reason } = outcome {
+            return Err(AppError::Internal(reason).into());
+        }
+        let rows = session.history().await;
+        let owner = rows
+            .turns
+            .iter()
+            .find(|t| t.id == turn.id())
+            .ok_or_else(|| AppError::Internal("Missing accepted turn".into()))?;
+        let mut messages = vec![
+            state
+                .chat_service
+                .session_message_response(&auth.user_id, &owner.user_message_id)
+                .await?,
+        ];
+        if let Some(id) = &owner.assistant_message_id {
+            messages.push(
+                state
+                    .chat_service
+                    .session_message_response(&auth.user_id, id)
+                    .await?,
+            );
+        }
+        return Ok(Json(messages));
+    }
     let response = state
         .chat_service
         .send_message(
@@ -109,6 +166,20 @@ async fn cancel_generation(
         .await
         .map_err(ApiError::from)?;
 
+    if let Some(session) = state
+        .harness
+        .managed_chat_session(&auth.user_id, &chat_id)
+        .await?
+    {
+        if let Some(turn) = session.current_turn_id().await {
+            session
+                .cancel_turn(&turn)
+                .await
+                .map_err(|e| crate::core::error::AppError::Conflict(e.to_string()))?;
+            return Ok(Json(serde_json::json!({"cancelled":true,"turn_id":turn})));
+        }
+        return Ok(Json(serde_json::json!({"cancelled":false})));
+    }
     let mut cancelled = state.active_sessions.cancel(&chat_id).await;
     if let Some(task_id) = &chat.task_id {
         cancelled |= state.task_executor.cancel_task(task_id).await;
@@ -153,7 +224,11 @@ async fn resolve_tool_calls(
         if let Some(typed) = resolution.hitl_response.clone() {
             let outcome = state
                 .harness
-                .resolve_and_resume(&resolution.tool_call_id, typed)
+                .resolve_chat_approval(
+                    &resolution.tool_call_id,
+                    resolution.request_id.as_deref(),
+                    typed,
+                )
                 .await
                 .map_err(ApiError::from)?;
             if let crate::inference::hitl::ResolveOutcome::Resolved {
@@ -189,6 +264,16 @@ async fn resolve_tool_calls(
             continue;
         }
 
+        if state
+            .harness
+            .managed_chat_session(&auth.user_id, &chat_id)
+            .await?
+            .is_some()
+        {
+            return Err(ApiError::from(crate::core::error::AppError::Validation(
+                "Session approvals require a typed HITL response".into(),
+            )));
+        }
         use crate::chat::message::models::ToolResolutionAction;
         let result = if resolution.action == ToolResolutionAction::Fail {
             state

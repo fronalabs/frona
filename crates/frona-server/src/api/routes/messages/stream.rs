@@ -20,6 +20,63 @@ pub(crate) async fn active_turn(
     Path(chat_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     state.chat_service.get_chat(&auth.user_id, &chat_id).await?;
+    if let Some(history) =
+        crate::chat::service::session_store::ChatSessionStore::read(&state.chat_service, &chat_id)
+            .await
+            .map_err(|error| AppError::Internal(error.to_string()))?
+    {
+        let pending: Vec<_> = history
+            .turns
+            .iter()
+            .filter(|turn| turn.state == frona_harness::session::TurnState::Queued)
+            .map(|turn| {
+                let input = turn.metadata.as_ref();
+                serde_json::json!({ "input": {
+                    "request_id": turn.request_id,
+                    "target": turn.expected_turn,
+                    "delivery": match turn.delivery {
+                        frona_harness::session::DeliveryMode::Queue => "queue",
+                        frona_harness::session::DeliveryMode::Steer => "steer",
+                    },
+                    "content": input.and_then(|v| v.get("content")),
+                    "attachments": input.and_then(|v| v.get("attachments")),
+                }})
+            })
+            .collect();
+        let turns: Vec<_> = history
+            .turns
+            .iter()
+            .map(|turn| {
+                serde_json::json!({
+                    "id": turn.id,
+                    "content": turn.metadata.as_ref().and_then(|m| m.get("content")),
+                    "state": turn.state,
+                    "request_id": turn.request_id,
+                    "user_message_id": turn.user_message_id,
+                    "assistant_message_id": turn.assistant_message_id,
+                })
+            })
+            .collect();
+        let active = history
+            .turns
+            .iter()
+            .find(|turn| turn.state == frona_harness::session::TurnState::Active)
+            .or_else(|| {
+                history.turns.iter().rev().find(|turn| {
+                    matches!(
+                        turn.state,
+                        frona_harness::session::TurnState::Suspended { .. }
+                    )
+                })
+            });
+        return Ok(Json(serde_json::json!({
+            "session_id": history.conversation_id,
+            "cursor": history.next_event_sequence,
+            "active_turn": active.map(|turn| &turn.id),
+            "pending": pending,
+            "turns": turns,
+        })));
+    }
     let mailbox = state.active_sessions.follow_ups.mailbox(&chat_id);
     let admission = mailbox.lock().await;
     let pending = state
@@ -37,11 +94,67 @@ pub(crate) async fn follow_up(
     Path(chat_id): Path<String>,
     Json(req): Json<FollowUp>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state.chat_service.get_chat(&auth.user_id, &chat_id).await?;
+    let chat = state.chat_service.get_chat(&auth.user_id, &chat_id).await?;
     // Complete admission if the client disconnects after the database write.
-    tokio::spawn(async move { admit_follow_up(&state, &chat_id, req).await })
-        .await
-        .map_err(|error| AppError::Internal(error.to_string()))?
+    tokio::spawn(async move {
+        if state
+            .chat_service
+            .follow_up_receipt(req.request_id)
+            .await?
+            .is_some()
+        {
+            return admit_follow_up(&state, &chat_id, req).await;
+        }
+        if state
+            .harness
+            .managed_chat_session(&auth.user_id, &chat_id)
+            .await?
+            .is_some()
+        {
+            if req.content.trim().is_empty() && req.attachments.is_empty() {
+                return Err(AppError::Validation(
+                    "A follow-up needs content or attachments".into(),
+                )
+                .into());
+            }
+            let delivery = match req.delivery {
+                crate::core::follow_ups::Delivery::Steer => {
+                    frona_harness::session::DeliveryMode::Steer
+                }
+                crate::core::follow_ups::Delivery::Queue => {
+                    frona_harness::session::DeliveryMode::Queue
+                }
+            };
+            let command =
+                parse_command(&state, &auth.user_id, &chat.agent_id, &req.content).await?;
+            let input = SendMessageRequest {
+                content: req.content,
+                attachments: req.attachments,
+                metadata: None,
+            };
+            let turn = state
+                .harness
+                .submit_chat_input(
+                    chat,
+                    req.request_id.to_string(),
+                    Some((req.target.clone(), delivery)),
+                    input,
+                    false,
+                    command,
+                )
+                .await?;
+            return Ok(Json(serde_json::json!({
+                "id": req.request_id,
+                "target": req.target,
+                "delivery": req.delivery,
+                "turn_id": turn.id,
+                "delivered": turn.transcript_position.is_some(),
+            })));
+        }
+        admit_follow_up(&state, &chat_id, req).await
+    })
+    .await
+    .map_err(|error| AppError::Internal(error.to_string()))?
 }
 
 async fn admit_follow_up(
@@ -82,6 +195,7 @@ pub(crate) async fn stream_message(
     auth: AuthUser,
     State(state): State<AppState>,
     Path(chat_id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SendMessageRequest>,
 ) -> Result<Json<MessageResponse>, ApiError> {
     let chat = state
@@ -90,6 +204,33 @@ pub(crate) async fn stream_message(
         .await
         .map_err(ApiError::from)?;
 
+    if state.harness.ordinary_session_chat(&chat).await? {
+        let command = parse_command(&state, &auth.user_id, &chat.agent_id, &req.content).await?;
+        let saved = state
+            .harness
+            .submit_chat_input(
+                chat,
+                super::request_id(&headers)?,
+                None,
+                req,
+                false,
+                command,
+            )
+            .await?;
+        let mut response = state
+            .chat_service
+            .get_message(&auth.user_id, &saved.user_message_id)
+            .await?
+            .into();
+        presign_response(
+            &state.presign_service,
+            &mut response,
+            &auth.user_id,
+            &auth.handle,
+        )
+        .await;
+        return Ok(Json(response));
+    }
     let mailbox = state.active_sessions.follow_ups.mailbox(&chat_id);
     let mut admission = mailbox.lock().await;
     let pending_tool = state
@@ -182,15 +323,7 @@ pub(crate) async fn stream_message(
                 AppError::Conflict("Choose steer or queue for the active turn".into()).into(),
             );
         }
-        let parsed_command = match slash::parse(&user_content) {
-            None => None,
-            Some(ParsedInvocation::Slash { name, rest }) => {
-                Some(resolve_slash_invocation(&state, &auth.user_id, &agent_id, name, rest).await?)
-            }
-            Some(ParsedInvocation::At { name, rest }) => {
-                Some(resolve_at_invocation(&state, &auth.user_id, name, rest).await?)
-            }
-        };
+        let parsed_command = parse_command(&state, &auth.user_id, &agent_id, &user_content).await?;
 
         let mut user_response = state
             .chat_service
@@ -263,6 +396,23 @@ pub(crate) async fn stream_message(
         });
 
         Ok(Json(user_response))
+    }
+}
+
+async fn parse_command(
+    state: &AppState,
+    user_id: &str,
+    agent_id: &str,
+    content: &str,
+) -> Result<Option<MessageCommand>, ApiError> {
+    match slash::parse(content) {
+        None => Ok(None),
+        Some(ParsedInvocation::Slash { name, rest }) => Ok(Some(
+            resolve_slash_invocation(state, user_id, agent_id, name, rest).await?,
+        )),
+        Some(ParsedInvocation::At { name, rest }) => Ok(Some(
+            resolve_at_invocation(state, user_id, name, rest).await?,
+        )),
     }
 }
 

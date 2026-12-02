@@ -4312,3 +4312,29 @@ async fn sdk_history_rolls_back_an_event_if_its_projection_row_is_missing() {
     assert!(store.on_input(&event).await.is_err());
     assert_eq!(reader().load().await.unwrap().next_event_sequence, 3);
 }
+
+#[tokio::test]
+async fn concurrent_frona_handlers_share_one_sdk_chat_session() {
+    let app = App::new().await;
+    let harness = Arc::new(app.harness);
+    let (first, second) = tokio::join!(
+        harness.open_chat_session(&app.user.id, &app.chat.id),
+        harness.open_chat_session(&app.user.id, &app.chat.id)
+    );
+    let (first, second) = (first.unwrap(), second.unwrap());
+    let input = || frona_harness::session::Input::from("hello").request_id("retry");
+    let (a, b) = tokio::join!(first.send(input()), second.send(input()));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.id(), b.id());
+    assert!(matches!(
+        a.wait_until_finished().await.unwrap(),
+        frona_harness::session::TurnState::Completed { .. }
+    ));
+    assert_eq!(first.history().await.turns.len(), 1);
+    assert!(
+        harness
+            .open_chat_session("other-user", &app.chat.id)
+            .await
+            .is_err()
+    );
+}

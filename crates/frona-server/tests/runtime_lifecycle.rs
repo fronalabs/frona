@@ -2277,3 +2277,306 @@ async fn parallel_poll_scenario() {
     );
     shutdown(&restarted).await;
 }
+
+#[tokio::test]
+async fn sdk_chat_owner_fences_stale_workers_and_preserves_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Surreal::new::<surrealdb::engine::local::Mem>(())
+        .await
+        .unwrap();
+    db.use_ns("frona").use_db("frona").await.unwrap();
+    let model = group(Script::new(vec![vec![AssistantContent::text("done")]]));
+    let a = fixture(db.clone(), dir.path(), model.clone(), vec![]).await;
+    let b = fixture(db.clone(), dir.path(), model, vec![]).await;
+    let user = create_user(&a, frona::handle!("alice"), "Alice")
+        .await
+        .unwrap();
+    let agent = create_agent(&a, &user.id, agent()).await.unwrap();
+    let chat = create_chat(&a, &user.id, &agent.id).await.unwrap();
+    let (left, right) = tokio::join!(
+        a.state.harness.open_chat_session(&user.id, &chat.id),
+        b.state.harness.open_chat_session(&user.id, &chat.id)
+    );
+    let (owner, other) = match (left, right) {
+        (Ok(session), Err(_)) => (session, &b),
+        (Err(_), Ok(session)) => (session, &a),
+        _ => panic!("exactly one worker must acquire the chat"),
+    };
+    let input = || frona_harness::session::Input::from("hello").request_id("same-request");
+    let receipt = owner.send(input()).await.unwrap();
+    assert!(matches!(
+        receipt.wait_until_finished().await.unwrap(),
+        frona_harness::session::TurnState::Completed { .. }
+    ));
+    db.query("UPDATE type::record('chat_session_owner',$chat) SET expires=time::now()")
+        .bind(("chat", chat.id.clone()))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let replacement = other
+        .state
+        .harness
+        .open_chat_session(&user.id, &chat.id)
+        .await
+        .unwrap();
+    assert!(owner.send("stale request").await.is_err());
+    let replay = replacement.send(input()).await.unwrap();
+    assert_eq!(receipt.id(), replay.id());
+    assert_eq!(
+        receipt.wait_until_finished().await.unwrap(),
+        replay.wait_until_finished().await.unwrap()
+    );
+    assert_eq!(replacement.history().await.turns.len(), 1);
+    shutdown(&a).await;
+    shutdown(&b).await;
+}
+
+#[tokio::test]
+async fn startup_recovers_sdk_queue_without_repeating_an_interrupted_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Surreal::new::<surrealdb::engine::local::Mem>(())
+        .await
+        .unwrap();
+    db.use_ns("frona").use_db("frona").await.unwrap();
+    let gate = Arc::new(HeldBuild::default());
+    let model = group(Script::new(vec![
+        call("held_build", serde_json::json!({})),
+        vec![AssistantContent::text("interrupted build")],
+        vec![AssistantContent::text("queue completed")],
+    ]));
+    let first = fixture(db.clone(), dir.path(), model.clone(), vec![gate.clone()]).await;
+    let user = create_user(&first, frona::handle!("alice"), "Alice")
+        .await
+        .unwrap();
+    let mut config = agent();
+    config.tools = Some(vec!["held_build".into()]);
+    let agent = create_agent(&first, &user.id, config).await.unwrap();
+    let chat = create_chat(&first, &user.id, &agent.id).await.unwrap();
+    let source = first
+        .state
+        .harness
+        .open_chat_session(&user.id, &chat.id)
+        .await
+        .unwrap();
+    source.send("compile").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
+        .await
+        .unwrap();
+    let queued = source.queue("report afterwards").await.unwrap();
+    shutdown(&first).await;
+    source.dispose().await.unwrap();
+    let second = fixture(db, dir.path(), model, vec![gate.clone()]).await;
+    let mut probe = ChatProbe::new(&second, &chat.id, &user).await;
+    second.state.harness.resume_all().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        probe.done("queue completed"),
+    )
+    .await
+    .expect("startup resumes queued SDK work");
+    let restored = second
+        .state
+        .harness
+        .open_chat_session(&user.id, &chat.id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        restored
+            .turn(queued.id())
+            .await
+            .unwrap()
+            .wait_until_finished()
+            .await
+            .unwrap(),
+        frona_harness::session::TurnState::Completed { .. }
+    ));
+    assert_eq!(
+        gate.invocations.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    shutdown(&second).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn http_steer_during_generation_preserves_response_and_retries_once() {
+    use tower::ServiceExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Surreal::new::<surrealdb::engine::local::Mem>(())
+        .await
+        .unwrap();
+    db.use_ns("frona").use_db("frona").await.unwrap();
+    let script = Script::new(vec![
+        vec![AssistantContent::text("generated A")],
+        vec![AssistantContent::text("answered B")],
+    ]);
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    *script.first_request.lock().unwrap() = Some((entered, wait));
+    let runtime = fixture(db, dir.path(), group(script.clone()), vec![]).await;
+    let user = create_user(&runtime, frona::handle!("alice"), "Alice")
+        .await
+        .unwrap();
+    let agent = create_agent(&runtime, &user.id, agent()).await.unwrap();
+    let chat = create_chat(&runtime, &user.id, &agent.id).await.unwrap();
+    let mut probe = ChatProbe::new(&runtime, &chat.id, &user).await;
+    probe.send("A").await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), started)
+        .await
+        .unwrap()
+        .unwrap();
+    let key = uuid::Uuid::new_v4().to_string();
+    let post = || {
+        probe.router.clone().oneshot(
+            axum::http::Request::post(format!("/api/chats/{}/messages/stream", chat.id))
+                .header("authorization", format!("Bearer {}", probe.token))
+                .header("content-type", "application/json")
+                .header("idempotency-key", &key)
+                .body(axum::body::Body::from(r#"{"content":"B"}"#))
+                .unwrap(),
+        )
+    };
+    let (first, retry) = tokio::join!(post(), post());
+    let mut ids = Vec::new();
+    for reply in [first.unwrap(), retry.unwrap()] {
+        assert!(reply.status().is_success());
+        let body = axum::body::to_bytes(reply.into_body(), 100_000)
+            .await
+            .unwrap();
+        ids.push(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"].clone());
+    }
+    assert_eq!(ids[0], ids[1]);
+    release.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), probe.done("answered B"))
+        .await
+        .unwrap();
+    let status = probe.request("follow-ups", None).await;
+    let turns = status["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["state"]["Redirected"]["to"], turns[1]["id"]);
+    assert_eq!(turns[1]["user_message_id"], ids[0]);
+    let history = script.history.lock().unwrap().clone();
+    assert_eq!(history.len(), 2);
+    assert!(
+        serde_json::to_string(&history[1])
+            .unwrap()
+            .contains("generated A")
+    );
+    shutdown(&runtime).await;
+}
+
+#[tokio::test]
+async fn sdk_pending_approval_survives_restart_and_wait_collects_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Surreal::new::<surrealdb::engine::local::Mem>(())
+        .await
+        .unwrap();
+    db.use_ns("frona").use_db("frona").await.unwrap();
+    let gate = Arc::new(HeldBuild {
+        approval: true,
+        ..Default::default()
+    });
+    let script = Script::new(vec![call("held_build", serde_json::json!({}))]);
+    let first = fixture(
+        db.clone(),
+        dir.path(),
+        group(script.clone()),
+        vec![gate.clone()],
+    )
+    .await;
+    let user = create_user(&first, frona::handle!("alice"), "Alice")
+        .await
+        .unwrap();
+    let mut config = agent();
+    config.tools = Some(vec!["held_build".into()]);
+    let agent = create_agent(&first, &user.id, config).await.unwrap();
+    let chat = create_chat(&first, &user.id, &agent.id).await.unwrap();
+    let source = first
+        .state
+        .harness
+        .open_chat_session(&user.id, &chat.id)
+        .await
+        .unwrap();
+    let turn = source.send("build").await.unwrap();
+    gate.release.notify_one();
+    let mut events = source.events(0);
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while !matches!(
+            turn.status().await.unwrap(),
+            frona_harness::session::TurnState::Suspended { .. }
+        ) {
+            events.next().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let parked = source.history().await;
+    let call_id = parked.call_id(parked.external_requests[0].origin);
+    shutdown(&first).await;
+    source.dispose().await.unwrap();
+    script.turns.lock().unwrap().extend([
+        call("wait", serde_json::json!({"id":call_id})),
+        vec![AssistantContent::text("collected")],
+    ]);
+    let second = fixture(db, dir.path(), group(script.clone()), vec![gate.clone()]).await;
+    second
+        .state
+        .tool_manager
+        .register_user_tool(&user.id, gate.clone())
+        .await;
+    let mut probe = ChatProbe::new(&second, &chat.id, &user).await;
+    second.state.harness.resume_all().await;
+    let resolution = |id: &str| {
+        serde_json::json!({
+            "resolutions": [{
+                "tool_call_id":call_id, "request_id":id,
+                "hitl_response":{"type":"Choice","data":"yes"}
+            }]
+        })
+    };
+    let url = format!("/api/chats/{}/tool-calls/resolve", chat.id);
+    let (stale, _) = chat_http(
+        &probe.router,
+        &probe.token,
+        &url,
+        Some(resolution("old-prompt")),
+    )
+    .await;
+    assert_eq!(stale, axum::http::StatusCode::CONFLICT);
+    probe
+        .request(
+            "tool-calls/resolve",
+            Some(resolution(&parked.external_requests[0].id)),
+        )
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(8), probe.done("collected"))
+        .await
+        .unwrap();
+    let history = second
+        .state
+        .harness
+        .open_chat_session(&user.id, &chat.id)
+        .await
+        .unwrap()
+        .history()
+        .await;
+    assert_eq!(history.turns.len(), 1);
+    assert_eq!(history.turns[0].id, turn.id());
+    assert!(history.external_requests[0].consumed);
+    let calls = second
+        .state
+        .chat_service
+        .get_tool_calls(&chat.id)
+        .await
+        .unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.name == "wait" && c.success && c.result == "compiled")
+    );
+    assert_eq!(
+        gate.invocations.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    shutdown(&second).await;
+}

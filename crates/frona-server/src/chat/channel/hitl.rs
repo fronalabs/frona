@@ -84,7 +84,7 @@ impl HitlDeliveryService {
     ) -> Result<ResolveOutcome, crate::core::error::AppError> {
         let outcome = self
             .harness
-            .resolve_and_resume(tool_call_id, response)
+            .resolve_chat_approval(tool_call_id, None, response)
             .await?;
         if let ResolveOutcome::Resolved {
             should_resume: true,

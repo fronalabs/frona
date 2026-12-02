@@ -1,4 +1,6 @@
+mod chat_updates;
 mod factory;
+mod managed_chat;
 pub use factory::{AgentHarness, ChatRunOptions};
 
 use std::sync::Arc;
@@ -51,6 +53,7 @@ pub struct AgentLoopOutcome {
 /// internally (their fields are already `Arc`-wrapped), explicit `Arc<T>` for
 /// services holding non-Clone state (`OnceLock`, `RwLock`, large config).
 pub struct Harness {
+    sessions: managed_chat::ChatSessions,
     pub(crate) chat_service: ChatService,
     pub(crate) user_service: UserService,
     pub(crate) storage_service: StorageService,
@@ -95,6 +98,7 @@ impl Harness {
         let commands = Arc::new(registry);
 
         Self {
+            sessions: Default::default(),
             chat_service,
             user_service,
             storage_service,
@@ -849,11 +853,49 @@ impl Harness {
         if let Err(error) = self.chat_service.interrupt_application_runs().await {
             tracing::error!(%error, "Failed to finalize interrupted application runs");
         }
+        let weak = Arc::downgrade(self);
+        let shutdown = self.shutdown_token.clone();
+        tokio::spawn(async move {
+            loop {
+                let Some(owner) = weak.upgrade() else {
+                    break;
+                };
+                let mut after = String::new();
+                loop {
+                    let rows = match owner.chat_service.recoverable_chats(&after).await {
+                        Ok(rows) if !rows.is_empty() => rows,
+                        Ok(_) => break,
+                        Err(error) => {
+                            tracing::error!(%error, "Failed to discover recoverable chats");
+                            break;
+                        }
+                    };
+                    for (chat, user) in rows {
+                        after.clone_from(&chat);
+                        match owner.open_chat_session(&user, &chat).await {
+                            Ok(_) | Err(AppError::Conflict(_)) => (),
+                            Err(error) => tracing::warn!(%chat, %error, "Chat recovery failed"),
+                        }
+                    }
+                }
+                drop(owner);
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => (),
+                }
+            }
+        });
         let mut executing: Vec<Message> = self.chat_service.find_executing_chat_messages().await;
         match self.chat_service.pending_follow_ups(None).await {
             Ok(pending) => {
                 for queued in pending {
-                    if executing.iter().any(|m| m.chat_id == queued.chat_id) {
+                    if self
+                        .chat_service
+                        .has_chat_session(&queued.chat_id)
+                        .await
+                        .unwrap_or(true)
+                        || executing.iter().any(|m| m.chat_id == queued.chat_id)
+                    {
                         continue;
                     }
                     match self
@@ -882,6 +924,14 @@ impl Harness {
             "Resuming interrupted chats from previous run"
         );
         for msg in executing {
+            if self
+                .chat_service
+                .has_chat_session(&msg.chat_id)
+                .await
+                .unwrap_or(true)
+            {
+                continue;
+            }
             let this = Arc::clone(self);
             let chat_id = msg.chat_id.clone();
             let msg_id = msg.id.clone();

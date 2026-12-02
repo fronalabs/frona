@@ -29,7 +29,7 @@ it.each([
   await act(() => composer.addAttachment(new File(["x"], name, { type })));
   expect(composer.getState().attachments).toHaveLength(1);
   act(() => composer.send());
-  await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledWith("chat-1", { content: "", attachments: [backend] }));
+  await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledWith("chat-1", { content: "", attachments: [backend] }, expect.any(String)));
 });
 
 it("retains the draft when staged metadata is missing and allows reattachment", async () => {

@@ -60,7 +60,7 @@ it.each([false, true])("uploads files selected after the attachment menu closes 
     if (onSend) {
       expect(onSend).toHaveBeenCalledWith("", [backend, secondBackend]);
     } else {
-      expect(mocks.sendMessage).toHaveBeenCalledWith("chat-1", { content: "", attachments: [backend, secondBackend] });
+      expect(mocks.sendMessage).toHaveBeenCalledWith("chat-1", { content: "", attachments: [backend, secondBackend] }, expect.any(String));
     }
   });
 });
@@ -138,7 +138,7 @@ it("does not send an in-progress upload through real Lexical Enter", async () =>
   await act(async () => { resolveUpload(backend); await adding; });
   expect(runtime.thread.composer.getState().attachments).toHaveLength(1);
   fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter", code: "Enter", keyCode: 13 });
-  await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledWith("chat-1", { content: "Wait for my upload", attachments: [backend] }));
+  await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledWith("chat-1", { content: "Wait for my upload", attachments: [backend] }, expect.any(String)));
 });
 
 it("preserves a failed upload's status when Enter is pressed, then permits reattachment", async () => {
@@ -156,7 +156,7 @@ it("preserves a failed upload's status when Enter is pressed, then permits reatt
   mocks.uploadFile.mockResolvedValueOnce(backend);
   await act(() => runtime.thread.composer.addAttachment(new File(["x"], "failed.txt", { type: "text/plain" })));
   fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter", code: "Enter", keyCode: 13 });
-  await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledWith("chat-1", { content: "Keep my file", attachments: [backend] }));
+  await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledWith("chat-1", { content: "Keep my file", attachments: [backend] }, expect.any(String)));
 });
 
 it.each([[false, "/he", "/help"], [true, "/he", "/help"], [false, "@te", "@tester"], [true, "@te", "@tester"]] as const)("lets suggestions consume Enter before submitting (standalone: %s, query: %s)", async (standalone, query, selected) => {

@@ -10,7 +10,7 @@ import type {
 } from "@assistant-ui/core";
 
 import type { CommandsResponse } from "@/lib/api-client";
-import { CLIENT_BUILTINS } from "@/components/chat/client-commands";
+import { CLIENT_BUILTINS, findClientBuiltin } from "@/components/chat/client-commands";
 
 /** Discovery endpoint marks agent entries with `argument_hint: "[prompt]"`. */
 function isAgentCommand(c: { argument_hint?: string }): boolean {
@@ -49,6 +49,7 @@ function buildItems(
   }
 
   for (const c of commands?.commands ?? []) {
+    if (findClientBuiltin(c.name)) continue;
     const agent = isAgentCommand(c);
     items.push({
       id: agent ? `agent:${c.name}` : `command:${c.name}`,
@@ -60,6 +61,7 @@ function buildItems(
   }
 
   for (const s of commands?.skills ?? []) {
+    if (findClientBuiltin(s.name)) continue;
     items.push({
       id: `skill:${s.name}`,
       type: "skill",

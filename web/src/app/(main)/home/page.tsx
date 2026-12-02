@@ -41,7 +41,7 @@ function HomeComposer() {
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <FronaComposer placeholder={`Ask ${agentName}`} onSend={handleSend} />
+      <FronaComposer agentId={systemAgent.id} placeholder={`Ask ${agentName}`} onSend={handleSend} />
       <div className="flex flex-wrap gap-3 mt-5 justify-center">
         {quickActions.map((action) => (
           <button

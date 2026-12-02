@@ -7,6 +7,7 @@ export type ChatSSEEvent =
   | { type: "reasoning"; content: string }
   | { type: "tool_call"; id: string; provider_call_id: string; name: string; arguments: unknown; description?: string }
   | { type: "tool_result"; id?: string; name: string; success: boolean; summary?: string }
+  | { type: "session_changed"; sessionId: string; cursor: number }
   | { type: "chat_message"; message: MessageResponse }
   | { type: "retry"; retryAfterSecs: number; reason: string }
   | { type: "inference_start" }
@@ -99,7 +100,10 @@ export class SSEEventBus {
               resolve = null;
               r({ value: event, done: false });
             } else {
-              queue.push(event);
+              if (queue.length >= 256) {
+                queue.length = 0;
+                for (const listener of bus.reconnectListeners) listener();
+              } else queue.push(event);
             }
           },
           close() {
@@ -184,6 +188,7 @@ export class SSEEventBus {
       buffer = [];
       this.chatBuffers.set(chatId, buffer);
     }
+    if (buffer.length >= 256) buffer.length = 0;
     buffer.push(event);
   }
 
@@ -313,6 +318,9 @@ export class SSEEventBus {
           success: parsed.success as boolean,
           summary: parsed.summary as string | undefined,
         });
+        break;
+      case "session_changed":
+        this.dispatchChat(chatId, { type: "session_changed", sessionId: parsed.session_id as string, cursor: parsed.cursor as number });
         break;
       case "chat_message":
         this.dispatchChat(chatId, { type: "chat_message", message: parsed.message as MessageResponse });

@@ -253,6 +253,7 @@ export interface HitlDelivery {
 }
 
 export interface Hitl {
+  request_id?: string;
   prompt: string;
   url: string;
   request: HitlRequest;

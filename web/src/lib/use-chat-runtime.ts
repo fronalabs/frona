@@ -6,7 +6,7 @@ import type { CompleteAttachment, AppendMessage, AttachmentAdapter, PendingAttac
 import type { ExternalStoreAdapter } from "@assistant-ui/react";
 import { ChatStore, type RetryInfo } from "./chat-store";
 import { sseBus } from "./sse-event-bus";
-import { sendMessage as apiSendMessage, cancelGeneration, api, uploadFile } from "./api-client";
+import { sendMessage as apiSendMessage, ApiError, cancelGeneration, api, uploadFile } from "./api-client";
 import { computeTimeMarkers, useTimezone } from "./format-time";
 import type { MessageResponse, ChatResponse, Attachment } from "./types";
 import { renderMessageBody } from "./task-result-render";
@@ -416,6 +416,7 @@ export function useChatRuntime({ chatId, agentId, onChatCreated }: ChatRuntimeOp
     });
   }, [store]);
 
+  const retrySend = useRef<{ key: string; id: ReturnType<typeof crypto.randomUUID> } | null>(null);
   const onNew = useCallback(async (message: AppendMessage) => {
     const text = message.content
       .filter((p): p is { type: "text"; text: string } => p.type === "text")
@@ -467,7 +468,16 @@ export function useChatRuntime({ chatId, agentId, onChatCreated }: ChatRuntimeOp
       const body = attachments.length
         ? { content: text, attachments }
         : { content: text };
-      await apiSendMessage(sendChatId, body);
+      const key = JSON.stringify([sendChatId, body]);
+      const attempt = retrySend.current?.key === key ? retrySend.current : { key, id: crypto.randomUUID() };
+      retrySend.current = attempt;
+      try {
+        await apiSendMessage(sendChatId, body, attempt.id);
+        if (retrySend.current === attempt) retrySend.current = null;
+      } catch (cause) {
+        if (cause instanceof ApiError && cause.kind === "http" && retrySend.current === attempt) retrySend.current = null;
+        throw cause;
+      }
     } catch (error) {
       store.failMessage(messageProcessingError(error));
     }

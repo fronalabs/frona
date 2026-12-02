@@ -27,7 +27,7 @@ function SpaceComposer({ spaceId }: { spaceId: string }) {
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <FronaComposer placeholder="Send a message to start a new chat..." onSend={handleSend} />
+      <FronaComposer agentId={systemAgent.id} placeholder="Send a message to start a new chat..." onSend={handleSend} />
     </AssistantRuntimeProvider>
   );
 }

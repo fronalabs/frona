@@ -385,9 +385,11 @@ export async function presignFile(owner: string, path: string): Promise<string> 
 export async function sendMessage(
   chatId: string,
   body: { content: string; attachments?: Attachment[] },
+  requestId = crypto.randomUUID(),
 ): Promise<MessageResponse> {
   return request<MessageResponse>(`/api/chats/${chatId}/messages/stream`, {
     method: "POST",
+    headers: { "Idempotency-Key": requestId },
     body: JSON.stringify(body),
   });
 }

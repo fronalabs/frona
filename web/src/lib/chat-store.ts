@@ -247,6 +247,8 @@ export class ChatStore {
   async loadMessages(chatId: string) {
     const request = ++this.historyRequest;
     const activityRevision = this.activityRevision;
+    const priorRows = new Map(this.messages.map(row => [row.id, row]));
+    const priorPrompts = new Map(this.pendingExternalTools);
     // Fire usage seed in parallel — failures are non-fatal (counter just
     // starts from zero and SSE catches up).
     void this.loadUsageSeed(chatId);
@@ -265,7 +267,7 @@ export class ChatStore {
       // changes that arrived while the request was in flight.
       this.messages = [
         ...messages.filter((message) => !existing.has(message.id)),
-        ...this.messages.map((message) => unchanged ? stored.get(message.id) ?? message : message),
+        ...this.messages.map((message) => unchanged || priorRows.get(message.id) === message ? stored.get(message.id) ?? message : message),
       ];
       this.sortMessagesChronologically();
       if (unchanged && !pendingSend && latest?.role === "agent") {
@@ -275,6 +277,13 @@ export class ChatStore {
           // A terminal message already known before a newer run began is not
           // evidence that this run has finished.
           this.clearStreaming();
+        }
+      }
+      for (const [id, tool] of this.pendingExternalTools) {
+        if (priorPrompts.get(id) !== tool) continue;
+        const owner = this.messages.find(row => row.id === tool.message_id);
+        if (owner === stored.get(tool.message_id) && owner && !owner.tool_calls?.some(t => t.id === id && t.hitl?.status === "pending")) {
+          this.pendingExternalTools.delete(id);
         }
       }
       this.hasMore = has_more;

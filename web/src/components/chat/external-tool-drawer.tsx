@@ -87,7 +87,7 @@ export function ExternalToolDrawer({ wizard }: { wizard: ToolWizardState }) {
   const chatId = chatCtx?.chatId;
 
   // Reset wizard state only when genuinely NEW pending tools arrive (different IDs)
-  const pendingIds = pendingTools.map((t) => t.id).join(",");
+  const pendingIds = pendingTools.map((t) => t.hitl?.request_id ?? t.id).join(",");
   const prevPendingIdsRef = useRef(pendingIds);
   useEffect(() => {
     const prev = prevPendingIdsRef.current;
@@ -110,9 +110,10 @@ export function ExternalToolDrawer({ wizard }: { wizard: ToolWizardState }) {
     setSubmitted(true);
 
     const resolutions = pendingTools.map((te) => {
-      const answer = finalAnswers.get(te.id);
+      const answer = finalAnswers.get(te.hitl?.request_id ?? te.id);
       return {
         tool_call_id: te.id,
+        request_id: te.hitl?.request_id,
         hitl_response: answer?.hitlResponse ?? skipResponse(te),
       };
     });
@@ -126,10 +127,10 @@ export function ExternalToolDrawer({ wizard }: { wizard: ToolWizardState }) {
     (hitlResponse: HitlResponse, displayText: string) => {
       if (!currentTool) return;
       const nextAnswers = new Map(answers);
-      nextAnswers.set(currentTool.id, { hitlResponse, displayText });
+      nextAnswers.set(currentTool.hitl?.request_id ?? currentTool.id, { hitlResponse, displayText });
       setAnswers(nextAnswers);
 
-      const allNowAnswered = pendingTools.every((te) => nextAnswers.has(te.id));
+      const allNowAnswered = pendingTools.every((te) => nextAnswers.has(te.hitl?.request_id ?? te.id));
       if (allNowAnswered) {
         submitAll(nextAnswers);
       } else if (safeIndex < total - 1) {
@@ -145,6 +146,7 @@ export function ExternalToolDrawer({ wizard }: { wizard: ToolWizardState }) {
     api.post(`/api/chats/${chatId}/tool-calls/resolve`, {
       resolutions: pendingTools.map((te) => ({
         tool_call_id: te.id,
+        request_id: te.hitl?.request_id,
         hitl_response: skipResponse(te),
       })),
     }).catch((err) => console.error("Failed to resolve tool calls", err));
@@ -152,7 +154,7 @@ export function ExternalToolDrawer({ wizard }: { wizard: ToolWizardState }) {
 
   if (!currentTool || submitted) return null;
 
-  const currentAnswer = answers.get(currentTool.id);
+  const currentAnswer = answers.get(currentTool.hitl?.request_id ?? currentTool.id);
   const isLast = safeIndex === total - 1;
   const isFirst = safeIndex === 0;
 

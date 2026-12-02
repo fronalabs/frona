@@ -69,7 +69,7 @@ it("renders a URL-less live upload locally and revokes its URL on unmount", asyn
   expect(created).toContain(previewUrl);
   expect(vi.mocked(URL.createObjectURL).mock.calls.every(([blob]) => blob === file)).toBe(true);
   expect(URL.revokeObjectURL).not.toHaveBeenCalledWith(previewUrl);
-  expect(mocks.sendMessage).toHaveBeenCalledWith("chat-preview", { content: "", attachments: [backend] });
+  expect(mocks.sendMessage).toHaveBeenCalledWith("chat-preview", { content: "", attachments: [backend] }, expect.any(String));
   view.unmount();
   // Sending can replace the submission preview with the persisted message preview.
   expect(vi.mocked(URL.revokeObjectURL).mock.calls.map(([url]) => url).sort()).toEqual(created.sort());

@@ -40,7 +40,7 @@ it("preserves a local image file through the real optimistic message conversion 
   await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledOnce());
   const message = result.current.runtime.thread.getState().messages.find((message) => message.role === "user");
   expect(message?.attachments[0]).toMatchObject({ type: "file", file, content: [{ type: "text", text: "[file: photo.png]" }] });
-  expect(mocks.sendMessage).toHaveBeenCalledWith("chat-1", { content: "", attachments: [backend] });
+  expect(mocks.sendMessage).toHaveBeenCalledWith("chat-1", { content: "", attachments: [backend] }, expect.any(String));
   expect(JSON.stringify(mocks.sendMessage.mock.calls)).not.toContain("blob:");
   expect(URL.createObjectURL).not.toHaveBeenCalled();
   unmount();

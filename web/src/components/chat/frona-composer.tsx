@@ -12,7 +12,7 @@ import { PaperAirplaneIcon, StopIcon, PlusIcon, XMarkIcon } from "@heroicons/rea
 import { ArrowUpTrayIcon, CloudIcon, FolderOpenIcon } from "@heroicons/react/24/outline";
 import { ComposerPastePlugin } from "./composer-paste-plugin";
 import { FileBrowserModal } from "@/components/chat/file-browser-modal";
-import { tryDispatchClientBuiltin } from "@/components/chat/client-commands";
+import { clientBuiltinFor } from "@/components/chat/client-commands";
 import {
   useFronaTriggerAdapter,
   fronaSlashFormatter,
@@ -24,6 +24,7 @@ import { usePendingTools } from "@/lib/pending-tools-context";
 import { ChatContext } from "@/lib/chat-context";
 import { useCommands } from "@/lib/use-commands";
 import { api } from "@/lib/api-client";
+import { useFollowUps, type Delivery } from "@/lib/use-follow-ups";
 import type { ToolWizardState } from "./external-tool-drawer";
 import type { Attachment } from "@/lib/types";
 
@@ -90,11 +91,18 @@ function TriggerPopoverItemButton({ item, index }: { item: Unstable_TriggerItem;
   );
 }
 
-export function FronaComposer({
+export function FronaComposer(props: React.ComponentProps<typeof ChatComposer>) {
+  const chat = useContext(ChatContext);
+  return <ChatComposer key={chat?.chatId ?? "new"} {...props} />;
+}
+
+function ChatComposer({
+  agentId,
   placeholder = "Send a message...",
   onSend,
   wizard,
 }: {
+  agentId?: string;
   placeholder?: string;
   onSend?: (content: string, attachments?: Attachment[]) => void;
   wizard?: ToolWizardState;
@@ -115,30 +123,51 @@ export function FronaComposer({
   const pendingTools = usePendingTools();
   const chatCtx = useContext(ChatContext);
   const commands = useCommands(chatCtx?.chatId);
+  const [delivery, setDelivery] = useState<Delivery>("steer");
+  const followUps = useFollowUps(chatCtx?.chatId, threadRunning);
+  const draft = useAuiState(s => JSON.stringify([delivery, s.composer.text, s.composer.attachments.map(a => a.id)]));
+  const retrying = draft === followUps.retryDraft;
+  const followUpMode = !!chatCtx?.chatId && (threadRunning || !!followUps.active || retrying);
+  const hasDraft = useAuiState(s => !!s.composer.text.trim() || s.composer.attachments.length > 0);
 
   const slashAdapter = useFronaTriggerAdapter(commands, "slash");
   const atAdapter = useFronaTriggerAdapter(commands, "at");
 
-  // Client built-ins (e.g. /new) dispatch locally; clear the composer so the
-  // chip isn't POSTed to the server.
+  const localCommand = useAuiState(s => !!clientBuiltinFor(s.composer.text.trim()));
+  const creatingChat = useRef(false);
+  const dispatchBuiltin = useCallback(async (text: string) => {
+    const command = clientBuiltinFor(text);
+    if (!command) return false;
+    if (creatingChat.current) return true;
+    creatingChat.current = true;
+    try {
+      await command.run({
+        chatId: chatCtx?.chatId,
+        agentId: chatCtx?.agentId ?? agentId,
+        router,
+      });
+      composerRuntime.setText("");
+      return true;
+    } catch (error) {
+      setAttachmentError(error instanceof Error ? error.message : "Could not start a new chat");
+      return true;
+    } finally {
+      creatingChat.current = false;
+    }
+  }, [composerRuntime, chatCtx?.chatId, chatCtx?.agentId, agentId, router]);
+
   const handleDirectiveInserted = useCallback(
     (item: Unstable_TriggerItem) => {
       if (item.type !== "client-builtin") return;
       const name = (item.metadata?.["name"] as string | undefined) ?? item.id;
-      void tryDispatchClientBuiltin(`/${name}`, {
-        chatId: chatCtx?.chatId,
-        agentId: chatCtx?.agentId,
-        router,
-      }).then(() => {
-        composerRuntime.setText("");
-      });
+      void dispatchBuiltin(`/${name}`);
     },
-    [composerRuntime, chatCtx?.chatId, chatCtx?.agentId, router],
+    [dispatchBuiltin],
   );
 
   const currentIndex = wizard?.currentIndex ?? 0;
   const safeIndex = Math.min(currentIndex, Math.max(0, pendingTools.length - 1));
-  const currentPendingTool = pendingTools.length > 0 ? pendingTools[safeIndex] : undefined;
+  const currentPendingTool = !wizard?.collapsed && !wizard?.submitted ? pendingTools[safeIndex] : undefined;
 
   const handleWizardAnswer = useCallback(() => {
     if (!currentPendingTool || !wizard) return;
@@ -160,15 +189,16 @@ export function FronaComposer({
     }
 
     const nextAnswers = new Map(wizard.answers);
-    nextAnswers.set(currentPendingTool.id, { hitlResponse, displayText: text });
+    nextAnswers.set(currentPendingTool.hitl?.request_id ?? currentPendingTool.id, { hitlResponse, displayText: text });
     wizard.setAnswers(nextAnswers);
 
-    const allNowAnswered = pendingTools.every((te) => nextAnswers.has(te.id));
+    const allNowAnswered = pendingTools.every((te) => nextAnswers.has(te.hitl?.request_id ?? te.id));
     if (allNowAnswered && chatCtx?.chatId) {
       const resolutions = pendingTools.map((te) => {
-        const ans = nextAnswers.get(te.id);
+        const ans = nextAnswers.get(te.hitl?.request_id ?? te.id);
         return {
           tool_call_id: te.id,
+          request_id: te.hitl?.request_id,
           hitl_response: ans?.hitlResponse ?? ({ type: "Choice", data: "User declined to answer" } as const),
         };
       });
@@ -252,15 +282,21 @@ export function FronaComposer({
             ? "bg-transparent p-4"
             : "rounded-2xl border border-border bg-surface-secondary p-4 focus-within:border-accent transition-colors"
           }
-          onSubmit={(e: React.FormEvent) => {
+          onSubmit={async (e: React.FormEvent) => {
             e.preventDefault();
+            const text = composerRuntime.getState().text.trim();
+            if (text.startsWith("/") && await dispatchBuiltin(text)) return;
             if (currentPendingTool) {
               handleWizardAnswer();
               return;
             }
-            if (threadRunning || !composerRuntime.getState().canSend) return;
+            if (followUps.sending) return;
+            if (attachmentsPending) {
+              setAttachmentError("Wait for the upload to finish before sending.");
+              return;
+            }
+            if ((!followUpMode && (threadRunning || !composerRuntime.getState().canSend))) return;
             const state = composerRuntime.getState();
-            const text = state.text.trim();
             if (!text && !state.attachments.length) return;
             let backendAttachments: Attachment[];
             try {
@@ -270,6 +306,16 @@ export function FronaComposer({
               return;
             }
             setAttachmentError(null);
+            if (followUpMode) {
+              await followUps.submit(delivery, text, backendAttachments, draft, async () => {
+                const current = composerRuntime.getState();
+                if (current.text !== state.text || current.attachments.length !== state.attachments.length ||
+                    !current.attachments.every((a, i) => a.id === state.attachments[i].id)) return;
+                composerRuntime.setText("");
+                await composerRuntime.clearAttachments();
+              });
+              return;
+            }
             if (onSend) {
               onSend(text, backendAttachments.length > 0 ? backendAttachments : undefined);
             } else {
@@ -277,6 +323,20 @@ export function FronaComposer({
             }
           }}
         >
+          {followUps.pending.length > 0 && (
+            <ul aria-label="Pending follow-ups" className="mb-2 text-sm text-text-secondary">
+              {followUps.pending.map(({ input }) => (
+                <li key={input.request_id}>{input.delivery === "queue" ? "Queued" : "Steering"} · {input.content || input.attachments.map(a => a.filename).join(", ")}</li>
+              ))}
+            </ul>
+          )}
+          {followUps.redirects.map(turn => (
+            <p key={turn.id} className="mb-2 text-sm text-text-secondary">
+              {turn.from || "Previous turn"} → {turn.to || "Follow-up"}
+            </p>
+          ))}
+          {followUps.error && <p role="alert" className="mb-2 text-sm text-error-text">{followUps.error}</p>}
+          {threadRunning && followUps.statusFailed && <button type="button" onClick={followUps.refresh}>Retry loading active turn</button>}
           {attachmentError && <p role="alert" className="mb-2 text-sm text-error-text">{attachmentError}</p>}
           <div className="flex flex-wrap gap-1.5 empty:hidden">
             <ComposerPrimitive.Attachments
@@ -348,6 +408,7 @@ export function FronaComposer({
                 <ComposerPrimitive.Cancel asChild>
                   <button
                     type="button"
+                    aria-label="Stop"
                     className="shrink-0 rounded-lg p-1.5 text-text-secondary hover:text-text-primary transition"
                   >
                     <StopIcon className="h-5 w-5" />
@@ -359,22 +420,38 @@ export function FronaComposer({
                 <ComposerPrimitive.Cancel asChild>
                   <button
                     type="button"
+                    aria-label="Stop"
                     className="shrink-0 rounded-lg p-1.5 text-text-secondary hover:text-text-primary transition"
                   >
                     <StopIcon className="h-5 w-5" />
                   </button>
                 </ComposerPrimitive.Cancel>
               </ThreadPrimitive.If>
-              <ThreadPrimitive.If running={false}>
+              {followUpMode && !currentPendingTool && (
+                <>
+                  <select aria-label="Follow-up behavior" value={delivery}
+                    className="rounded-lg border border-border bg-surface-secondary px-2 py-1 text-sm"
+                    onChange={event => setDelivery(event.target.value as Delivery)}>
+                    <option value="steer">Steer</option>
+                    <option value="queue">Queue</option>
+                  </select>
+                  <button type="submit" aria-label={delivery === "steer" ? "Steer agent" : "Queue message"}
+                    disabled={!localCommand && ((!followUps.active && !retrying) || !hasDraft || attachmentsPending || followUps.sending)}
+                    className="rounded-lg p-1.5 text-text-secondary disabled:opacity-50">
+                    <PaperAirplaneIcon className="h-5 w-5" />
+                  </button>
+                </>
+              )}
+              {!followUpMode && <ThreadPrimitive.If running={false}>
                   <button
                     type="submit"
                     aria-label="Send message"
-                    disabled={!currentPendingTool && (attachmentsPending || !canSend)}
+                    disabled={!currentPendingTool && !localCommand && (followUps.sending || attachmentsPending || !canSend)}
                     className="shrink-0 rounded-lg p-1.5 text-text-secondary hover:text-text-primary transition"
                   >
                     <PaperAirplaneIcon className="h-5 w-5" />
                   </button>
-              </ThreadPrimitive.If>
+              </ThreadPrimitive.If>}
               </>
               )}
             </div>

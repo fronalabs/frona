@@ -958,3 +958,27 @@ describe("ChatStore: full streaming sequence", () => {
     expect(display[0].content).toBe("All done.");
   });
 });
+
+it("removes an approval resolved during disconnection while the next response runs", async () => {
+  const store = new ChatStore();
+  const tool = makeToolCall({
+    hitl: { request_id: "approval-A", prompt: "Continue?", url: "", request: { type: "Question", data: { options: ["yes"] } }, status: "pending", response: null, delivery: null },
+  });
+  store.handleEvent({ type: "inference_paused", reason: { type: "Hitl" }, message: makeAgentMessage({ tool_calls: [tool] }) });
+  expect(store.getPendingExternalTools()).toHaveLength(1);
+  const { api } = await import("../api-client");
+  const messages = [
+    makeAgentMessage({ tool_calls: [{ ...tool, hitl: { ...tool.hitl!, status: "resolved" } }] }),
+    makeAgentMessage({ id: "B", status: "executing" }),
+  ];
+  const get = vi.spyOn(api, "get").mockImplementation(async path => {
+    if (!path.endsWith("/messages")) return { totals: {} };
+    store.handleEvent({ type: "token", content: "B is streaming" });
+    return { messages, has_more: false };
+  });
+  try {
+    await store.loadMessages("chat-1");
+    expect(store.getPendingExternalTools()).toHaveLength(0);
+    expect(store.isRunning).toBe(true);
+  } finally { get.mockRestore(); }
+});

@@ -80,6 +80,7 @@ pub trait InferenceObserver: Send + Sync {
 /// Borrowed, optional observation configuration. No identity records are needed.
 #[derive(Clone, Copy, Default)]
 pub struct Observations<'a> {
+    progress: Option<&'a tokio::sync::mpsc::Sender<super::provider::StreamToken>>,
     observer: Option<&'a dyn InferenceObserver>,
     attribution: &'a [(&'a str, &'a str)],
 }
@@ -87,9 +88,18 @@ pub struct Observations<'a> {
 impl<'a> Observations<'a> {
     pub fn new(observer: &'a dyn InferenceObserver) -> Self {
         Self {
+            progress: None,
             observer: Some(observer),
             attribution: &[],
         }
+    }
+
+    pub(crate) fn after_progress(
+        mut self,
+        progress: &'a tokio::sync::mpsc::Sender<super::provider::StreamToken>,
+    ) -> Self {
+        self.progress = Some(progress);
+        self
     }
 
     pub fn with_attribution(mut self, attribution: &'a [(&'a str, &'a str)]) -> Self {
@@ -104,6 +114,13 @@ impl<'a> Observations<'a> {
         fallback_index: u8,
         latency: LatencyMetrics,
     ) {
+        // Usage closes an attempt. Let the publisher drain tokens already sent
+        // by that attempt before exposing its usage to observers.
+        if self.observer.is_some()
+            && let Some(progress) = self.progress
+        {
+            drop(progress.reserve_many(progress.max_capacity()).await);
+        }
         if let Some(observer) = self.observer
             && let Err(error) = observer
                 .usage(UsageObservation {

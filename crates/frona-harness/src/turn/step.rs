@@ -56,7 +56,12 @@ pub(super) async fn invoke_observed(
         // and an undrained public receiver cannot backpressure this channel.
         const TOKEN_BUFFER: usize = 16;
         let (tokens, mut receiver) = tokio::sync::mpsc::channel(TOKEN_BUFFER);
-        let invocation = model.invoke_with_origin(request, Some(tokens), observations, execution);
+        let invocation = model.invoke_with_origin(
+            request,
+            Some(tokens.clone()),
+            observations.after_progress(&tokens),
+            execution,
+        );
         tokio::pin!(invocation);
         let emit = |token| {
             publisher.emit(|| match token {

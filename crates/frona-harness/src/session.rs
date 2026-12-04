@@ -437,6 +437,12 @@ impl Turn {
     ) -> Result<T, SessionError> {
         let mut changed = self.session.inner.changed.subscribe();
         loop {
+            if crate::harness::hooks::inside_session_hook(self.session.id()) {
+                return Err(SessionError::ReentrantHook);
+            }
+            // An external request and the corresponding turn pause publish under
+            // this lock. Return only after both storage and host hooks finish.
+            let driver = self.session.inner.state.lock().await;
             let result = self.session.inner.history.read(|history| {
                 let turn = history
                     .turns
@@ -449,9 +455,10 @@ impl Turn {
                 return Ok(result);
             }
             self.session.check_hook()?;
-            if let Some(reason) = &self.session.inner.state.lock().await.failure {
+            if let Some(reason) = &driver.failure {
                 return Err(SessionError::Interrupted(reason.clone()));
             }
+            drop(driver);
             changed
                 .changed()
                 .await

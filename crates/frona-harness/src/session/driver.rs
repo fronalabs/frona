@@ -34,6 +34,9 @@ impl Session {
         mut control: Controls,
     ) -> Result<(), SessionError> {
         'turns: loop {
+            if self.inner.shutdown.is_cancelled() {
+                return Err(SessionError::Interrupted("session shutting down".into()));
+            }
             self.deliver(c, &current).await?;
             let prepared = match self.prepare(&current).await {
                 Ok(PreparedInput::Model(prepared)) => prepared,
@@ -152,6 +155,9 @@ impl Session {
             current.state = TurnState::Active;
             let mut failure = None;
             loop {
+                if self.inner.shutdown.is_cancelled() {
+                    return Err(SessionError::Interrupted("session shutting down".into()));
+                }
                 if answer.is_none() && !control.steer.is_cancelled() && !control.stop.is_cancelled()
                 {
                     let (request, step) = self.inner.history.read(|history| {

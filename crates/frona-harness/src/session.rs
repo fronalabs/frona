@@ -47,6 +47,7 @@ pub enum SessionError {
     UnknownTurn(String),
 }
 pub struct SessionBuilder {
+    shutdown: CancellationToken,
     tool_concurrency: std::num::NonZeroUsize,
     model: Model<'static>,
     host: Option<Arc<dyn TurnHost>>,
@@ -57,6 +58,7 @@ pub struct SessionBuilder {
 impl SessionBuilder {
     pub(crate) fn new(model: Model<'static>) -> Self {
         Self {
+            shutdown: CancellationToken::new(),
             tool_concurrency: model.tool_concurrency(),
             model,
             host: None,
@@ -64,6 +66,12 @@ impl SessionBuilder {
             tools: ToolRegistry::default(),
             registration_error: None,
         }
+    }
+
+    /// Finish recording the current step before yielding the active turn for recovery.
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     pub fn host(mut self, host: impl TurnHost + 'static) -> Self {
@@ -159,6 +167,7 @@ impl SessionBuilder {
             inner: Arc::new(SessionInner {
                 id,
                 progress,
+                shutdown: self.shutdown,
                 closed: CancellationToken::new(),
                 host: self.host,
                 model: self.model,
@@ -183,6 +192,7 @@ pub struct Session {
     inner: Arc<SessionInner>,
 }
 struct SessionInner {
+    shutdown: CancellationToken,
     closed: CancellationToken,
     progress: crate::harness::progress::ProgressOwner,
     host: Option<Arc<dyn TurnHost>>,
@@ -244,6 +254,25 @@ impl Session {
         drop(state);
         self.dispose().await.is_ok()
     }
+    /// Wait for a step already in flight to finish recording before disposing.
+    /// The shutdown token prevents a new step during the grace period.
+    pub async fn shutdown(&self, grace: std::time::Duration) -> Result<(), SessionError> {
+        if crate::harness::hooks::inside_session_hook(self.id()) {
+            return Err(SessionError::ReentrantHook);
+        }
+        self.inner.shutdown.cancel();
+        let mut changed = self.inner.changed.subscribe();
+        let _ = tokio::time::timeout(grace, async {
+            while self.inner.state.lock().await.active.is_some() {
+                if changed.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        self.dispose().await
+    }
+
     /// Release process-local work when the host relinquishes this session.
     /// Durable history retains unfinished effects for explicit recovery.
     pub async fn dispose(&self) -> Result<(), SessionError> {

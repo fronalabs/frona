@@ -21,7 +21,7 @@ const QUARANTINED_TASK_TOOLS: &[&str] = &["complete_task", "fail_task", "defer_t
 const QUARANTINED_CONTINUOUS_SIGNAL_TOOLS: &[&str] =
     &["report_signal", "complete_task", "fail_task"];
 
-fn quarantine_filter(task: &Task) -> Option<crate::tool::registry::ToolFilter> {
+pub(crate) fn quarantine_filter(task: &Task) -> Option<crate::tool::registry::ToolFilter> {
     use crate::tool::registry::ToolFilter;
     if !task.quarantined {
         return None;

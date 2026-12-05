@@ -71,59 +71,10 @@ impl ChatSessionContext {
             .await?
             .ok_or_else(|| AppError::NotFound("User not found".into()))?;
 
-        // Load task early so `build_agent_registry` can register
-        // task-domain tools in the same pass.
-        let task = if let Some(ref task_id) = chat.task_id {
-            Some(
-                harness
-                    .task_service
-                    .find_by_id(task_id)
-                    .await?
-                    .ok_or_else(|| AppError::NotFound("Task".into()))?,
-            )
-        } else {
-            None
-        };
-        let task_in_progress = task.as_ref().is_some_and(|t| {
-            !matches!(t.kind, crate::agent::task::models::TaskKind::Cron { .. })
-                && matches!(
-                    t.status,
-                    crate::agent::task::models::TaskStatus::Pending
-                        | crate::agent::task::models::TaskStatus::InProgress
-                )
-        });
-        let task_ctx = if task_in_progress {
-            task.clone().map(|t| crate::tool::manager::TaskToolContext {
-                task: t,
-                storage_service: harness.storage_service.clone(),
-                prompts: harness.prompts.clone(),
-                chat_service: harness.chat_service.clone(),
-                task_service: harness.task_service.clone(),
-            })
-        } else {
-            None
-        };
-
+        let task = harness.chat_task(&chat).await?;
         let mut tool_registry = harness
-            .tool_manager
-            .build_agent_registry(user_id, &agent, &harness.policy_service, task_ctx)
+            .chat_tools(user_id, &agent, &chat, task.as_ref())
             .await;
-
-        // `send_message` initiates a new user-facing message; it only makes sense
-        // when the agent is firing autonomously in its heartbeat chat. In a task
-        // chat the delivery channel is `complete_task.result`; in a normal chat
-        // the agent already replies by streaming. Allowing it elsewhere lets the
-        // model duplicate work or, worse, satisfy a "send a reminder" instruction
-        // via `send_message` and then leave `complete_task.result` empty against
-        // a non-nullable schema.
-        let in_heartbeat_chat = agent.heartbeat_chat_id.as_deref() == Some(&chat.id);
-        if !in_heartbeat_chat {
-            tool_registry.deny(&["send_message"]);
-        }
-
-        harness
-            .mcp_service
-            .register_agent_tool(&mut tool_registry, &harness.prompts);
 
         let model_group = harness
             .chat_service
@@ -133,17 +84,10 @@ impl ChatSessionContext {
                 &frona_harness::inference::ModelRef::PRIMARY,
             )?;
 
-        // Cron is already filtered from `task_in_progress`: TASK.md would prompt
-        // complete_task → status=Completed → cron stops firing forever.
-        let task_prompt = task_in_progress
-            .then(|| harness.prompts.read("TASK.md"))
-            .flatten();
-
-        if task_in_progress {
-            tool_registry.apply_filter(&crate::tool::registry::ToolFilter::DenyList(&[
-                "create_recurring_task",
-            ]));
-        }
+        let task_prompt = task
+            .as_ref()
+            .filter(|task| has_task_tools(task))
+            .and_then(|_| harness.prompts.read("TASK.md"));
 
         let model_config = model_group.main.clone();
         let conv_ctx = ConversationContext {
@@ -236,5 +180,61 @@ impl ChatSessionContext {
             tool_ctx,
             cancel_token,
         })
+    }
+}
+
+fn has_task_tools(task: &crate::agent::task::models::Task) -> bool {
+    use crate::agent::task::models::{TaskKind, TaskStatus};
+    !matches!(task.kind, TaskKind::Cron { .. })
+        && matches!(task.status, TaskStatus::Pending | TaskStatus::InProgress)
+}
+
+impl Harness {
+    pub(crate) async fn chat_task(
+        &self,
+        chat: &Chat,
+    ) -> Result<Option<crate::agent::task::models::Task>, AppError> {
+        let Some(id) = &chat.task_id else {
+            return Ok(None);
+        };
+        self.task_service
+            .find_by_id(id)
+            .await?
+            .map(Some)
+            .ok_or_else(|| AppError::NotFound("Task".into()))
+    }
+
+    /// Use the same scoped tools when preparing a turn and when rechecking a live invocation.
+    pub(crate) async fn chat_tools(
+        &self,
+        user: &str,
+        agent: &crate::agent::models::Agent,
+        chat: &Chat,
+        task: Option<&crate::agent::task::models::Task>,
+    ) -> AgentToolRegistry {
+        let active = task.filter(|task| has_task_tools(task));
+        let task_ctx = active.map(|task| crate::tool::manager::TaskToolContext {
+            task: task.clone(),
+            storage_service: self.storage_service.clone(),
+            prompts: self.prompts.clone(),
+            chat_service: self.chat_service.clone(),
+            task_service: self.task_service.clone(),
+        });
+        let mut tools = self
+            .tool_manager
+            .build_agent_registry(user, agent, &self.policy_service, task_ctx)
+            .await;
+        if agent.heartbeat_chat_id.as_deref() != Some(&chat.id) {
+            tools.deny(&["send_message"]);
+        }
+        self.mcp_service
+            .register_agent_tool(&mut tools, &self.prompts);
+        if active.is_some() {
+            tools.deny(&["create_recurring_task"]);
+        }
+        if let Some(filter) = task.and_then(crate::agent::task::executor::quarantine_filter) {
+            tools.apply_filter(&filter);
+        }
+        tools
     }
 }

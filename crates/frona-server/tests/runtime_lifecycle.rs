@@ -1769,18 +1769,30 @@ async fn follow_up_scenario(mode: &str) {
         }
     }
     if mode == "approval" {
-        while let Some(event) = events.recv().await {
-            if matches!(
-                event.kind,
-                frona::chat::broadcast::BroadcastEventKind::Inference(
-                    frona::inference::InferenceEventKind::Paused { .. }
-                )
-            ) {
-                break;
+        let call = loop {
+            let event = events.recv().await.expect("approval event stream closed");
+            if let frona::chat::broadcast::BroadcastEventKind::Inference(
+                frona::inference::InferenceEventKind::Paused { message, .. },
+            ) = event.kind
+            {
+                break message
+                    .tool_calls
+                    .into_iter()
+                    .find(|call| call.hitl.is_some())
+                    .expect("pending tool");
             }
-        }
-        let (status, response) =
-            chat_http(&router, &token, &stream, Some(json!({"content":"yes"}))).await;
+        };
+        let (status, response) = chat_http(
+            &router,
+            &token,
+            &format!("/api/chats/{}/tool-calls/resolve", chat.id),
+            Some(json!({"resolutions":[{
+                "tool_call_id": call.id,
+                "request_id": call.hitl.unwrap().request_id.unwrap(),
+                "hitl_response":{"type":"Choice","data":"yes"}
+            }]})),
+        )
+        .await;
         assert!(status.is_success(), "{response}");
     }
     let follow_id = loop {
@@ -2472,7 +2484,7 @@ async fn http_steer_during_generation_preserves_response_and_retries_once() {
 }
 
 #[tokio::test]
-async fn sdk_pending_approval_survives_restart_and_wait_collects_result() {
+async fn sdk_pending_approval_survives_restart_and_completes_original_call() {
     let dir = tempfile::tempdir().unwrap();
     let db = Surreal::new::<surrealdb::engine::local::Mem>(())
         .await
@@ -2520,10 +2532,11 @@ async fn sdk_pending_approval_survives_restart_and_wait_collects_result() {
     let call_id = parked.call_id(parked.external_requests[0].origin);
     shutdown(&first).await;
     source.dispose().await.unwrap();
-    script.turns.lock().unwrap().extend([
-        call("wait", serde_json::json!({"id":call_id})),
-        vec![AssistantContent::text("collected")],
-    ]);
+    script
+        .turns
+        .lock()
+        .unwrap()
+        .push_back(vec![AssistantContent::text("collected")]);
     let second = fixture(db, dir.path(), group(script.clone()), vec![gate.clone()]).await;
     second
         .state
@@ -2575,10 +2588,14 @@ async fn sdk_pending_approval_survives_restart_and_wait_collects_result() {
         .get_tool_calls(&chat.id)
         .await
         .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, call_id);
+    assert!(calls[0].success);
+    assert_eq!(calls[0].result, "compiled");
     assert!(
-        calls
-            .iter()
-            .any(|c| c.name == "wait" && c.success && c.result == "compiled")
+        serde_json::to_string(script.history.lock().unwrap().last().unwrap())
+            .unwrap()
+            .contains("compiled")
     );
     assert_eq!(
         gate.invocations.load(std::sync::atomic::Ordering::SeqCst),

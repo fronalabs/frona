@@ -1775,7 +1775,7 @@ impl ChatService {
         response: Option<String>,
         hitl_response: Option<crate::inference::hitl::HitlResponse>,
     ) -> Result<ToolResolveResult, AppError> {
-        let mut te = self
+        let te = self
             .tool_call_repo
             .find_by_id(tool_call_id)
             .await?
@@ -1816,13 +1816,13 @@ impl ChatService {
 
         let response_text = response.unwrap_or_else(|| "Human resolved the request.".to_string());
 
-        if let Some(ref mut h) = te.hitl {
-            h.status = ToolStatus::Resolved;
-            h.response = hitl_response.clone();
-        }
-
-        te.result = response_text;
-        self.tool_call_repo.update(&te).await?;
+        self.persist_hitl_answer(
+            tool_call_id,
+            ToolStatus::Resolved,
+            hitl_response,
+            response_text,
+        )
+        .await?;
 
         let message = self
             .message_repo
@@ -1830,6 +1830,30 @@ impl ChatService {
             .await?
             .ok_or_else(|| AppError::NotFound("Message not found".into()))?;
         Ok(ToolResolveResult::Changed(message.into()))
+    }
+
+    /// Only update the fields owned by the approval transport. Session-backed
+    /// calls also carry journal correlation fields on this record.
+    async fn persist_hitl_answer(
+        &self,
+        id: &str,
+        status: ToolStatus,
+        response: Option<crate::inference::hitl::HitlResponse>,
+        result: String,
+    ) -> Result<(), AppError> {
+        let mut rows = self.tool_call_repo.db()
+            .query("UPDATE type::record('tool_call',$id) SET hitl.status=$status, hitl.response=$response, result=$result WHERE hitl.status=$pending OR (hitl.status=$status AND result=$result) RETURN VALUE meta::id(id)")
+            .bind(("id", id.to_owned()))
+            .bind(("status", status))
+            .bind(("response", response))
+            .bind(("result", result))
+            .bind(("pending", ToolStatus::Pending))
+            .await.map_err(db_err)?;
+        let ids: Vec<String> = rows.take(0).map_err(db_err)?;
+        if ids.is_empty() {
+            return Err(AppError::Conflict("Tool approval already changed".into()));
+        }
+        Ok(())
     }
 
     pub async fn deny_tool_call(
@@ -1847,7 +1871,7 @@ impl ChatService {
         response: Option<String>,
         hitl_response: Option<crate::inference::hitl::HitlResponse>,
     ) -> Result<ToolResolveResult, AppError> {
-        let mut te = self
+        let te = self
             .tool_call_repo
             .find_by_id(tool_call_id)
             .await?
@@ -1880,13 +1904,13 @@ impl ChatService {
 
         let response_text = response.unwrap_or_else(|| "User denied the request.".to_string());
 
-        if let Some(ref mut h) = te.hitl {
-            h.status = ToolStatus::Denied;
-            h.response = hitl_response.clone();
-        }
-
-        te.result = response_text;
-        self.tool_call_repo.update(&te).await?;
+        self.persist_hitl_answer(
+            tool_call_id,
+            ToolStatus::Denied,
+            hitl_response,
+            response_text,
+        )
+        .await?;
 
         let message = self
             .message_repo

@@ -140,9 +140,18 @@ impl Session {
                 }
             },
         ));
-        let (_, results) = tokio::try_join!(ordinary, async {
+        let results = tokio::try_join!(ordinary, async {
             Ok::<_, SessionError>(observations.await)
-        })?;
+        });
+        let (_, results) = match results {
+            Err(SessionError::Cancelled) if control.stop.is_cancelled() => {
+                // Dispatch stopped the conversation with open tool slots. The
+                // session driver must still pair those slots and finish the turn.
+                c.reactivate();
+                return Ok(());
+            }
+            result => result?,
+        };
         for (action, result) in results {
             if let Some(result) = result? {
                 c.resolve(action, result).await?;

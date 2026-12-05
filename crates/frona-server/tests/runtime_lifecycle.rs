@@ -1649,7 +1649,7 @@ async fn stream_worker_routes_steer_and_queue_at_their_delivery_boundaries() {
     for mode in ["steer", "queue", "mixed", "stop", "approval"] {
         tokio::time::timeout(std::time::Duration::from_secs(25), follow_up_scenario(mode))
             .await
-            .expect("worker must settle");
+            .unwrap_or_else(|_| panic!("{mode} worker must settle"));
     }
 }
 async fn follow_up_scenario(mode: &str) {
@@ -1856,6 +1856,12 @@ async fn follow_up_scenario(mode: &str) {
         return;
     }
     if mode == "stop" {
+        let (_, status) = chat_http(&router, &token, &follow, None).await;
+        assert_eq!(status["turns"][0]["state"], "Cancelled");
+        let calls = state.chat_service.get_tool_calls(&chat.id).await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].success);
+        assert_eq!(calls[0].result, "Turn cancelled");
         assert!(
             gate.cancel_token
                 .lock()
@@ -1897,7 +1903,7 @@ async fn follow_up_scenario(mode: &str) {
     );
     // The Done event precedes releasing ownership of the mailbox. A submit
     // racing that release must either commit once or receive a stale target.
-    let raced = json!({"request_id":uuid::Uuid::new_v4(),"delivery":"steer","target":format!("follow-up-{}",ack["id"].as_str().unwrap()),"content":"final answer race"});
+    let raced = json!({"request_id":uuid::Uuid::new_v4(),"delivery":"steer","target":ack["turn_id"],"content":"final answer race"});
     let (status, _) = chat_http(&router, &token, &follow, Some(raced.clone())).await;
     if status.is_success() {
         while let Some(event) = events.recv().await {

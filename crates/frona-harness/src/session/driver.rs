@@ -223,7 +223,6 @@ impl Session {
                                 self.execute(c, &step.actions, &control, &prepared).await
                             {
                                 match e {
-                                    SessionError::Cancelled if control.stop.is_cancelled() => {}
                                     SessionError::Budget(ref reason) => {
                                         c.reactivate();
                                         for action in c.pending_actions()?.actions {

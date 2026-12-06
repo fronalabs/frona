@@ -15,6 +15,7 @@ use frona_harness::{
 use std::collections::HashMap;
 
 pub(super) struct ChatUpdates {
+    task_chat: bool,
     service: ChatService,
     user: String,
     events: EventSender,
@@ -23,6 +24,7 @@ pub(super) struct ChatUpdates {
 
 impl ChatUpdates {
     pub(super) fn new(
+        task_chat: bool,
         service: ChatService,
         user: String,
         events: EventSender,
@@ -34,6 +36,7 @@ impl ChatUpdates {
             .filter_map(|t| Some((t.id.clone(), t.assistant_message_id.clone()?)))
             .collect();
         Self {
+            task_chat,
             service,
             user,
             events,
@@ -41,6 +44,9 @@ impl ChatUpdates {
         }
     }
     fn changed(&self, id: &EventId) {
+        if self.task_chat {
+            return;
+        }
         self.events.send_kind(BroadcastEventKind::SessionChanged {
             session: id.session,
             cursor: id.sequence + 1,
@@ -59,6 +65,9 @@ impl HarnessHook for ChatUpdates {
     async fn on_input(&mut self, event: &Event<InputEvent>) -> HookResult {
         self.changed(&event.id);
         if let InputEvent::Delivered { message_id, .. } = &event.data {
+            if self.task_chat && self.service.find_message(message_id).await?.is_none() {
+                return Ok(());
+            }
             self.events.send_kind(BroadcastEventKind::ChatMessage {
                 message: self.message(message_id).await?,
             });

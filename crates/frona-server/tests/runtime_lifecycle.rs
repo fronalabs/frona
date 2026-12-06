@@ -459,17 +459,26 @@ async fn delegated_task_persists_completion_and_parent_result() {
         .await
         .unwrap();
     db.use_ns("frona").use_db("frona").await.unwrap();
-    let script = Script::new(vec![call(
-        "complete_task",
-        serde_json::json!({"result":"Delegated result"}),
-    )]);
+    let script = Script::new(vec![
+        vec![AssistantContent::text("I will check the result.")],
+        call(
+            "complete_task",
+            serde_json::json!({"result":"Delegated result"}),
+        ),
+        vec![AssistantContent::text("The task is done.")],
+    ]);
     let runtime = fixture(db, dir.path(), group(script), vec![]).await;
     let user = create_user(&runtime, frona::handle!("alice"), "Alice")
         .await
         .unwrap();
+    let mut delegate_request = agent();
+    delegate_request.handle = Some("delegate".into());
+    let delegate = create_agent(&runtime, &user.id, delegate_request)
+        .await
+        .unwrap();
     let agent = create_agent(&runtime, &user.id, agent()).await.unwrap();
     let chat = create_chat(&runtime, &user.id, &agent.id).await.unwrap();
-    let task=runtime.state.task_service.create(&user.id,serde_json::from_value(serde_json::json!({"agent_id":agent.id,"title":"Delegated task","description":"Produce the result","source_agent_id":agent.id,"source_chat_id":chat.id,"resume_parent":false,"result_description":"The completed result"})).unwrap()).await.unwrap();
+    let task=runtime.state.task_service.create(&user.id,serde_json::from_value(serde_json::json!({"agent_id":delegate.id,"title":"Delegated task","description":"Produce the result","source_agent_id":agent.id,"source_chat_id":chat.id,"resume_parent":false,"result_description":"The completed result"})).unwrap()).await.unwrap();
     run_task(&runtime, &user.id, &task.id).await.unwrap();
     idle(&runtime).await;
     let task = runtime
@@ -485,6 +494,32 @@ async fn delegated_task_persists_completion_and_parent_result() {
         "{task:?}"
     );
     assert_eq!(task.result_summary.as_deref(), Some("Delegated result"));
+    let task_rows = runtime
+        .state
+        .chat_service
+        .get_stored_messages(task.chat_id.as_deref().unwrap())
+        .await
+        .unwrap();
+    let instruction = task_rows
+        .iter()
+        .filter(|row| row.content == "Produce the result")
+        .collect::<Vec<_>>();
+    assert_eq!(instruction.len(), 1);
+    assert_eq!(
+        instruction[0].role,
+        frona::chat::message::models::MessageRole::Agent
+    );
+    assert_eq!(instruction[0].agent_id.as_ref(), Some(&agent.id));
+    assert!(
+        task_rows
+            .iter()
+            .any(|row| row.content == "The task is done.")
+    );
+    assert!(
+        task_rows
+            .iter()
+            .all(|row| row.role != frona::chat::message::models::MessageRole::User)
+    );
     use frona::chat::message::repository::MessageRepository;
     let messages = frona::db::repo::messages::SurrealMessageRepo::new(runtime.state.db.clone())
         .find_by_chat_id(&chat.id)

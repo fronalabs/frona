@@ -29,7 +29,17 @@ pub struct ChatInput {
     pub context_state: Option<crate::agent::context::AgentContextState>,
 }
 
+/// A task turn can be admitted without adding a visible message (executor retries).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TaskInput {
+    context: Option<Message>,
+    signature: Option<crate::agent::context::AgentContextSignature>,
+    message: Option<Message>,
+    context_state: Option<crate::agent::context::AgentContextState>,
+}
+
 pub struct ChatSessionStore {
+    task_chat: bool,
     db: Surreal<Db>,
     user_id: String,
     chat_id: String,
@@ -130,6 +140,50 @@ impl ChatService {
             .map_err(super::db_err)?;
         let ids: Vec<String> = rows.take(0).map_err(super::db_err)?;
         Ok(!ids.is_empty())
+    }
+
+    pub(crate) async fn task_input(
+        &self,
+        task: &crate::agent::task::models::Task,
+        chat_id: &str,
+        mut row: Option<Message>,
+        prompt: String,
+    ) -> Result<frona_harness::session::Input, AppError> {
+        let mut chat = self.get_chat(&task.user_id, chat_id).await?;
+        let prior = chat.agent_context_state.clone();
+        let mut assistant = Message::builder(chat_id, MessageRole::Agent, String::new())
+            .agent_id(task.agent_id.clone())
+            .status(MessageStatus::Executing)
+            .build();
+        let source = row.as_mut().unwrap_or(&mut assistant);
+        let context = self
+            .bind_message_context(&mut chat, source, None, Some(task))
+            .await?;
+        let signature = source.agent_context_signature.clone();
+        let text = match &row {
+            Some(message) if message.role == MessageRole::Agent => {
+                format!("<task>\n{}\n</task>", message.inference_content())
+            }
+            Some(message) => message.inference_content().to_owned(),
+            None => prompt,
+        };
+        let mut parts = Vec::new();
+        if let Some(context) = &context
+            && !context.inference_content().is_empty()
+        {
+            parts.push(rig_core::message::UserContent::text(
+                context.inference_content(),
+            ));
+        }
+        parts.push(rig_core::message::UserContent::text(text));
+        let mut input = frona_harness::session::Input::new(parts);
+        input.metadata = Some(serde_json::to_value(TaskInput {
+            context,
+            signature,
+            message: row,
+            context_state: (chat.agent_context_state != prior).then_some(chat.agent_context_state),
+        })?);
+        Ok(input)
     }
 
     /// Freeze the same context, skill expansion and image content as an ordinary inbound.
@@ -246,6 +300,7 @@ impl ChatSessionStore {
         let import_revision: Option<String> = result.take(0).map_err(source)?;
         let history = reader.load().await?;
         Ok(Self {
+            task_chat: chat.task_id.is_some(),
             db,
             import_revision,
             lease: None,
@@ -411,6 +466,23 @@ impl ChatSessionStore {
         };
         match event {
             E::Input(e) => match &e.data {
+                InputEvent::Accepted(t) if self.task_chat => {
+                    let input: TaskInput = serde_json::from_value(
+                        t.metadata.clone().ok_or("Missing task admission")?,
+                    )?;
+                    if let Some(state) = input.context_state {
+                        require_update(tx.query("UPDATE type::record('chat',$chat) SET agent_context_state=$state WHERE user_id=$user RETURN VALUE meta::id(id)")
+                            .bind(("chat",self.chat_id.clone())).bind(("user",self.user_id.clone())).bind(("state",state)).await?)?;
+                    }
+                    if let Some(context) = input.context {
+                        let id = context.id.clone();
+                        self.create_message(tx, context, &id).await?;
+                    }
+                    if let Some(row) = input.message {
+                        self.create_message(tx, row, &t.user_message_id).await?;
+                    }
+                }
+                InputEvent::Delivered { .. } if self.task_chat => {}
                 InputEvent::Accepted(t) => {
                     let content = t
                         .input
@@ -454,10 +526,19 @@ impl ChatSessionStore {
                     assistant_message_id,
                     ..
                 } => {
-                    let row = Message::builder(&self.chat_id, MessageRole::Agent, String::new())
-                        .agent_id(self.agent_id.clone())
-                        .status(MessageStatus::Executing)
-                        .build();
+                    let mut row =
+                        Message::builder(&self.chat_id, MessageRole::Agent, String::new())
+                            .agent_id(self.agent_id.clone())
+                            .status(MessageStatus::Executing)
+                            .build();
+                    if self.task_chat {
+                        let input: TaskInput = serde_json::from_value(
+                            turn.and_then(|t| t.metadata.clone())
+                                .ok_or("Missing task admission")?,
+                        )?;
+                        row.agent_context_signature = input.signature;
+                        return self.create_message(tx, row, assistant_message_id).await;
+                    }
                     self.create_message(tx, row, assistant_message_id).await?;
                     let user = turn.ok_or("Missing input owner")?;
                     require_update(tx.query("UPDATE type::record('message',$id) SET agent_context_signature=type::record('message',$user).agent_context_signature,agent_id=type::record('message',$user).agent_id ?? agent_id WHERE chat_id=$chat RETURN VALUE meta::id(id)")
@@ -532,6 +613,15 @@ impl ChatSessionStore {
                 let response_id = assistant()?;
                 require_update(tx.query("UPDATE type::record('message',$id) SET provider_turns=object::extend(provider_turns ?? {},$entry) WHERE chat_id=$chat RETURN VALUE meta::id(id)")
                     .bind(("id",response_id.clone())).bind(("chat",self.chat_id.clone())).bind(("entry",serde_json::json!({step.to_string():native}))).await?)?;
+                if self.task_chat {
+                    let text = frona_harness::inference::provider::extract_text_from_choice(
+                        &native.content,
+                    )
+                    .unwrap_or_default();
+                    let reasoning = crate::inference::tool_loop::extract_reasoning(&native.content);
+                    require_update(tx.query("UPDATE type::record('message',$id) SET content=$text, reasoning=$reasoning WHERE chat_id=$chat RETURN VALUE meta::id(id)")
+                        .bind(("id", response_id.clone())).bind(("chat", self.chat_id.clone())).bind(("text", text)).bind(("reasoning", reasoning)).await?)?;
+                }
                 for (slot, call) in native.tool_calls().enumerate() {
                     let id = self
                         .history

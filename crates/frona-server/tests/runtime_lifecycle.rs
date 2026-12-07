@@ -1156,7 +1156,11 @@ async fn pending_results_survive_shutdown_and_recovery_until_explicit_readiness(
         } else {
             vec![AssistantContent::text("after answer")]
         };
-        let script = Script::new(vec![next]);
+        let mut responses = vec![next];
+        if task_mode {
+            responses.push(vec![AssistantContent::text("Completed the task.")]);
+        }
+        let script = Script::new(responses);
         let runtime = fixture(
             db,
             dir.path(),
@@ -1241,7 +1245,15 @@ async fn pending_results_survive_shutdown_and_recovery_until_explicit_readiness(
             .unwrap();
         }
         idle(&runtime).await;
-        assert_eq!(script.history.lock().unwrap().len(), 1);
+        let task_state = match &task_id {
+            Some(id) => runtime.state.task_service.find_by_id(id).await.unwrap(),
+            None => None,
+        };
+        assert_eq!(
+            script.history.lock().unwrap().len(),
+            if task_mode { 2 } else { 1 },
+            "unexpected provider calls after {mode} readiness, task state {task_state:?}"
+        );
         if let Some(task_id) = &task_id {
             assert_eq!(
                 runtime

@@ -738,6 +738,25 @@ impl ChatSessionStore {
     async fn approval(&self, tx: &Transaction<Db>, event: &HitlEvent) -> HookResult {
         use crate::inference::{hitl::Hitl, tool_call::ToolStatus};
         let id = &event.observing_call_id;
+        let external = match &event.change {
+            HitlChange::Requested { request, .. } => {
+                request.get("external_callback") == Some(&serde_json::Value::Bool(true))
+            }
+            _ => self
+                .history
+                .external_requests
+                .iter()
+                .any(|r| r.id == event.request_id && r.request["external_callback"] == true),
+        };
+        if external {
+            // Callback completion is owned by the transport. The journal supplies
+            // the pending observation without manufacturing a human approval.
+            return Ok(());
+        }
+        if matches!(&event.change, HitlChange::Resolved { response } if response.get("recorded_result").is_some())
+        {
+            return Ok(()); // The authorized host already persisted its decision.
+        }
         match &event.change {
             HitlChange::Requested { request, .. } => {
                 let mut hitl: Hitl = serde_json::from_value(request.clone())?;

@@ -792,6 +792,12 @@ impl frona_harness::tools::Tool for ChatTool {
         let Some(effects) = ToolEffects::read(&output).map_err(legacy_error)? else {
             return Ok(frona_harness::tools::ToolOutcome::Finished(output));
         };
+        if effects.pending_external && effects.hitl.is_none() {
+            return Ok(frona_harness::tools::ToolOutcome::PendingInput {
+                prompt: effects.text,
+                request: serde_json::json!({"external_callback":true}),
+            });
+        }
         if let Some(hitl) = effects.hitl {
             return Ok(frona_harness::tools::ToolOutcome::PendingInput {
                 prompt: hitl.prompt.clone(),
@@ -808,6 +814,17 @@ impl frona_harness::tools::Tool for ChatTool {
         answer: Value,
         ctl: &ToolContext<'_>,
     ) -> ToolResult {
+        if let Some(result) = answer.get("recorded_result") {
+            let value = result.as_str().ok_or_else(|| {
+                frona_harness::tools::ToolError::failed("Invalid recorded callback result")
+            })?;
+            let output = frona_harness::tools::ToolOutput::text(value);
+            return if answer["success"] == true {
+                Ok(output)
+            } else {
+                Err(frona_harness::tools::ToolError::Feedback(output))
+            };
+        }
         let hitl =
             serde_json::from_value(request).map_err(frona_harness::tools::ToolError::failed)?;
         self.host

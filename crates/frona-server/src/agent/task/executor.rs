@@ -625,6 +625,33 @@ impl TaskExecutor {
             _ => None,
         };
         let first_history = session.history().await;
+        // A legacy transport may persist its callback result and mark the
+        // response ready before waking us. Bind it to the journal observation.
+        for request in first_history
+            .external_requests
+            .iter()
+            .filter(|r| r.decision.is_none() && !r.revoked)
+        {
+            let call = service
+                .get_tool_call(&first_history.call_id(request.observation))
+                .await?
+                .ok_or_else(|| AppError::NotFound("Task tool observation".into()))?;
+            let response = service.get_message(&task.user_id, &call.message_id).await?;
+            if response.status == Some(MessageStatus::Executing)
+                && (request.request["external_callback"] == true
+                    || call.hitl.as_ref().is_some_and(|h| {
+                        h.status != crate::inference::tool_call::ToolStatus::Pending
+                    }))
+            {
+                session
+                    .resolve(
+                        &request.id,
+                        serde_json::json!({"recorded_result":call.result,"success":call.success}),
+                    )
+                    .await
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+            }
+        }
         let injected_run = injected.is_some()
             || signal_request.as_ref().is_some_and(|request| {
                 first_history

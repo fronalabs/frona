@@ -166,6 +166,13 @@ async fn cancel_generation(
         .await
         .map_err(ApiError::from)?;
 
+    if let Some(task) = &chat.task_id {
+        let task_cancelled = state.task_executor.cancel_task(task).await;
+        let reply_cancelled = state.active_sessions.cancel(&chat_id).await;
+        return Ok(Json(
+            serde_json::json!({"cancelled":task_cancelled || reply_cancelled}),
+        ));
+    }
     if let Some(session) = state
         .harness
         .managed_chat_session(&auth.user_id, &chat_id)
@@ -180,10 +187,7 @@ async fn cancel_generation(
         }
         return Ok(Json(serde_json::json!({"cancelled":false})));
     }
-    let mut cancelled = state.active_sessions.cancel(&chat_id).await;
-    if let Some(task_id) = &chat.task_id {
-        cancelled |= state.task_executor.cancel_task(task_id).await;
-    }
+    let cancelled = state.active_sessions.cancel(&chat_id).await;
     Ok(Json(serde_json::json!({ "cancelled": cancelled })))
 }
 

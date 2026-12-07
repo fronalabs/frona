@@ -105,11 +105,12 @@ pub(crate) async fn follow_up(
         {
             return admit_follow_up(&state, &chat_id, req).await;
         }
-        if state
-            .harness
-            .managed_chat_session(&auth.user_id, &chat_id)
-            .await?
-            .is_some()
+        if chat.task_id.is_none()
+            && state
+                .harness
+                .managed_chat_session(&auth.user_id, &chat_id)
+                .await?
+                .is_some()
         {
             if req.content.trim().is_empty() && req.attachments.is_empty() {
                 return Err(AppError::Validation(

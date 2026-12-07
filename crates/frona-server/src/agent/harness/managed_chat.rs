@@ -30,7 +30,7 @@ use std::{
 };
 use tokio::sync::OnceCell;
 
-type ChatSessionCell = Arc<OnceCell<Session>>;
+type ChatSessionCell = Arc<OnceCell<(Session, SessionLease)>>;
 
 #[derive(Default)]
 pub(super) struct ChatSessions {
@@ -47,7 +47,29 @@ impl Harness {
         user_id: &str,
         chat_id: &str,
     ) -> Result<Session, AppError> {
-        let session = self.load_chat_session(user_id, chat_id).await?;
+        let chat = self.chat_service.get_chat(user_id, chat_id).await?;
+        if chat.task_id.is_some() {
+            return Err(AppError::Validation(
+                "Task chats use the task executor".into(),
+            ));
+        }
+        self.resume_session(chat).await
+    }
+
+    pub(crate) async fn open_task_session(
+        self: &Arc<Self>,
+        task: &crate::agent::task::models::Task,
+        chat_id: &str,
+    ) -> Result<Session, AppError> {
+        let chat = self.chat_service.get_chat(&task.user_id, chat_id).await?;
+        if chat.task_id.as_deref() != Some(&task.id) {
+            return Err(AppError::Conflict("Task does not own this chat".into()));
+        }
+        self.resume_session(chat).await
+    }
+
+    async fn resume_session(self: &Arc<Self>, chat: Chat) -> Result<Session, AppError> {
+        let session = self.load_chat_session(chat).await?;
         session
             .resume()
             .await
@@ -55,18 +77,8 @@ impl Harness {
         Ok(session)
     }
 
-    async fn load_chat_session(
-        self: &Arc<Self>,
-        user_id: &str,
-        chat_id: &str,
-    ) -> Result<Session, AppError> {
-        let chat = self.chat_service.get_chat(user_id, chat_id).await?;
-        if chat.task_id.is_some() {
-            return Err(AppError::Validation(
-                "Task chats use the task executor".into(),
-            ));
-        }
-        let key = (user_id.to_owned(), chat_id.to_owned());
+    async fn load_chat_session(self: &Arc<Self>, chat: Chat) -> Result<Session, AppError> {
+        let key = (chat.user_id.clone(), chat.id.clone());
         let cell = self
             .sessions
             .chats
@@ -78,13 +90,50 @@ impl Harness {
         let session = cell
             .get_or_try_init(|| self.build_chat_session(chat, Arc::downgrade(&cell)))
             .await?;
-        Ok(session.clone())
+        Ok(session.0.clone())
+    }
+
+    /// An aborted executor relinquishes its in-flight model request. Recovery
+    /// can claim the same journal after the old worker has stopped writing.
+    pub(crate) async fn interrupt_task_session(
+        &self,
+        user: &str,
+        chat: &str,
+    ) -> Result<(), AppError> {
+        let key = (user.to_owned(), chat.to_owned());
+        let cell = self
+            .sessions
+            .chats
+            .lock()
+            .expect("chat sessions")
+            .get(&key)
+            .cloned();
+        if let Some(cell) = cell
+            && let Some((session, lease)) = cell.get()
+        {
+            session
+                .dispose()
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            lease.release().await?;
+            let mut chats = self.sessions.chats.lock().expect("chat sessions");
+            if chats
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &cell))
+            {
+                chats.remove(&key);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn ordinary_session_chat(
         self: &Arc<Self>,
         chat: &Chat,
     ) -> Result<bool, AppError> {
+        if chat.task_id.is_some() {
+            return Ok(false);
+        }
         if self
             .managed_chat_session(&chat.user_id, &chat.id)
             .await?
@@ -92,8 +141,7 @@ impl Harness {
         {
             return Ok(true);
         }
-        if chat.task_id.is_some()
-            || chat.channel_id.is_some()
+        if chat.channel_id.is_some()
             || self.active_sessions.is_registered(&chat.id)
             || self
                 .chat_service
@@ -133,7 +181,7 @@ impl Harness {
         user_id: &str,
         chat_id: &str,
     ) -> Result<Option<Session>, AppError> {
-        self.chat_service.get_chat(user_id, chat_id).await?;
+        let chat = self.chat_service.get_chat(user_id, chat_id).await?;
         let cached = self
             .sessions
             .chats
@@ -141,12 +189,12 @@ impl Harness {
             .expect("chat sessions")
             .get(&(user_id.to_owned(), chat_id.to_owned()))
             .and_then(|cell| cell.get())
-            .cloned();
+            .map(|(session, _)| session.clone());
         if let Some(session) = cached {
             return Ok(Some(session));
         }
         if self.chat_service.has_chat_session(chat_id).await? {
-            return self.load_chat_session(user_id, chat_id).await.map(Some);
+            return self.load_chat_session(chat).await.map(Some);
         }
         Ok(None)
     }
@@ -199,11 +247,11 @@ impl Harness {
             return Ok(ResolveOutcome::AlreadyResolved);
         }
         Ok(ResolveOutcome::Resolved {
-            should_resume: false, // The SDK schedules the continuation itself.
+            should_resume: chat.task_id.is_some(), // Task executor observes the resumed SDK turn.
             user_id: chat.user_id,
             chat_id: chat.id,
             message_id: call.message_id,
-            task_id: None,
+            task_id: chat.task_id,
         })
     }
 
@@ -317,11 +365,27 @@ impl Harness {
         }
     }
 
+    fn session_builder(
+        &self,
+        chat: &Chat,
+    ) -> Arc<dyn crate::inference::conversation::ConversationBuilder> {
+        if chat.task_id.is_some() {
+            Arc::new(crate::inference::conversation::TaskConversationBuilder {
+                user_service: self.user_service.clone(),
+                storage_service: self.storage_service.clone(),
+                agent_service: self.agent_service.clone(),
+                continuation_prompt: None,
+            })
+        } else {
+            Arc::new(self.chat_builder())
+        }
+    }
+
     async fn build_chat_session(
         self: &Arc<Self>,
         chat: Chat,
-        cell: Weak<OnceCell<Session>>,
-    ) -> Result<Session, AppError> {
+        cell: Weak<OnceCell<(Session, SessionLease)>>,
+    ) -> Result<(Session, SessionLease), AppError> {
         let agent = self
             .agent_service
             .get(&chat.user_id, &chat.agent_id)
@@ -335,12 +399,12 @@ impl Harness {
             agent_id: chat.agent_id.clone(),
             model_config: group.main.clone(),
         };
-        let builder = self.chat_builder();
+        let builder = self.session_builder(&chat);
         let mut store = ChatSessionStore::open(ChatHistoryReader {
             service: &self.chat_service,
             chat_id: &chat.id,
             through_message: None,
-            builder: &builder,
+            builder: builder.as_ref(),
             context: &context,
         })
         .await
@@ -356,12 +420,17 @@ impl Harness {
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
         let updates = super::chat_updates::ChatUpdates::new(
+            chat.task_id.is_some(),
             self.chat_service.clone(),
             chat.user_id.clone(),
             events.clone(),
             &history,
         );
         let host = ChatTurnHost {
+            task_budget: chat
+                .task_id
+                .as_ref()
+                .map(|_| Arc::new(frona_harness::harness::budget::DefaultBudget::default())),
             lease: lease.clone(),
             harness: Arc::downgrade(self),
             user: chat.user_id,
@@ -369,6 +438,7 @@ impl Harness {
         };
         let result = frona_harness::harness::Harness::new(Model::from_group(group))
             .session()
+            .with_shutdown(self.shutdown_token.child_token())
             .host(host)
             .hook(updates)
             .open(store)
@@ -383,6 +453,7 @@ impl Harness {
         let owner = Arc::downgrade(self);
         let shutdown = self.shutdown_token.clone();
         let owned = session.clone();
+        let retained_lease = lease.clone();
         let mailbox = self.active_sessions.follow_ups.mailbox(&key.1);
         tokio::spawn(async move {
             let _admission = loop {
@@ -394,7 +465,11 @@ impl Harness {
                     }
                 }
             };
-            let _ = owned.dispose().await;
+            if shutdown.is_cancelled() {
+                let _ = owned.shutdown(std::time::Duration::from_secs(5)).await;
+            } else {
+                let _ = owned.dispose().await;
+            }
             if let Err(error) = lease.release().await {
                 tracing::warn!(%error, "Failed to release chat session lease");
             }
@@ -408,12 +483,13 @@ impl Harness {
                 }
             }
         });
-        Ok(session)
+        Ok((session, retained_lease))
     }
 }
 
 #[derive(Clone)]
 struct ChatTurnHost {
+    task_budget: Option<Arc<frona_harness::harness::budget::DefaultBudget>>,
     lease: SessionLease,
     harness: Weak<Harness>,
     user: String,
@@ -441,14 +517,17 @@ impl ChatTurnHost {
         let events =
             h.broadcast_service
                 .create_event_sender(&self.user, &chat.id, chat.space_id.clone());
-        Ok(InferenceContext::new(
+        let task = h.chat_task(&chat).await?;
+        let mut context = InferenceContext::new(
             user,
             agent,
             chat,
             events,
             h.shutdown_token.clone(),
             h.shutdown_token.child_token(),
-        ))
+        );
+        context.task = task;
+        Ok(context)
     }
 
     async fn resume_tool(
@@ -465,8 +544,12 @@ impl ChatTurnHost {
         let mut ctx = self.tool_context(agent).await.map_err(legacy_error)?;
         ctx.cancel_token = ctl.cancellation.clone();
         let registry = h
-            .tool_manager
-            .build_agent_registry(&self.user, &ctx.agent, &h.policy_service, None)
+            .chat_tools(
+                &self.user,
+                &ctx.agent,
+                crate::inference::request::active_chat(&ctx).map_err(legacy_error)?,
+                ctx.task.as_ref(),
+            )
             .await;
         if !registry.definitions().iter().any(|d| d.id == callback) {
             return Err(frona_harness::tools::ToolError::failed(
@@ -518,29 +601,36 @@ impl TurnHost for ChatTurnHost {
             .get_chat(&self.user, &self.chat)
             .await
             .map_err(session_error)?;
-        let mut user_row = h
-            .chat_service
-            .get_message(&self.user, &input.turn.user_message_id)
-            .await
-            .map_err(session_error)?;
         let mut chat = chat;
-        if let Some(agent) = &user_row.agent_id {
+        let mut user_row = if chat.task_id.is_none() {
+            Some(
+                h.chat_service
+                    .get_message(&self.user, &input.turn.user_message_id)
+                    .await
+                    .map_err(session_error)?,
+            )
+        } else {
+            None
+        };
+        if let Some(agent) = user_row.as_ref().and_then(|row| row.agent_id.as_ref()) {
             chat.agent_id = agent.clone();
         }
+        let bound = user_row.as_ref().map(|row| row.id.as_str());
         let mut session = crate::chat::session::ChatSessionContext::build(
             &h,
             &self.user,
             chat.clone(),
-            Some(&user_row.id),
+            bound,
             h.shutdown_token.child_token(),
-            Arc::new(h.chat_builder()),
+            h.session_builder(&chat),
             &[],
             Default::default(),
         )
         .await
         .map_err(session_error)?;
-        if let Some(crate::chat::message::models::MessageCommand::Command { name, args }) =
-            user_row.command.clone()
+        if let Some(user_row) = user_row.as_mut()
+            && let Some(crate::chat::message::models::MessageCommand::Command { name, args }) =
+                user_row.command.clone()
             && let Some(command) = h.commands.get(&name)
         {
             use crate::chat::command::{CommandContext, CommandOutcome};
@@ -560,7 +650,7 @@ impl TurnHost for ChatTurnHost {
                 session: &mut session,
                 user: &user,
                 chat: &mut chat,
-                request: &mut user_row,
+                request: user_row,
                 response: &mut reply,
             };
             return match command.run(&args, &mut ctx).await.map_err(session_error)? {
@@ -603,7 +693,7 @@ impl TurnHost for ChatTurnHost {
         let mut prepared = PreparedTurn::new(
             Model::from_group(group.clone()),
             tools,
-            Arc::new(frona_harness::harness::budget::DefaultBudget::default()),
+            self.task_budget.clone().unwrap_or_default(),
         );
         if !text_only {
             let events = context.event_tx.clone();
@@ -682,11 +772,14 @@ impl frona_harness::tools::Tool for ChatTool {
             .map_err(legacy_error)?;
         context.cancel_token = ctl.cancellation.clone();
         context.file_paths.clone_from(&self.context.file_paths);
-        let mut registry = h
-            .tool_manager
-            .build_agent_registry(&self.host.user, &context.agent, &h.policy_service, None)
+        let registry = h
+            .chat_tools(
+                &self.host.user,
+                &context.agent,
+                crate::inference::request::active_chat(&context).map_err(legacy_error)?,
+                context.task.as_ref(),
+            )
             .await;
-        h.mcp_service.register_agent_tool(&mut registry, &h.prompts);
         self.host.lease.check().await.map_err(legacy_error)?;
         let output = crate::tool::runtime_dispatch::call_runtime_tool(
             &registry,

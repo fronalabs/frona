@@ -933,6 +933,7 @@ async fn task_shutdown_retains_partial_work_and_recovery_requires_a_valid_lifecy
     let resumed = Script::new(vec![
         call("complete_task", serde_json::json!({"result":"invalid"})),
         call("complete_task", serde_json::json!({"result":7})),
+        vec![AssistantContent::text("Reported the result.")],
     ]);
     let runtime = fixture(
         db,
@@ -954,7 +955,7 @@ async fn task_shutdown_retains_partial_work_and_recovery_requires_a_valid_lifecy
     assert_eq!(saved.result_summary.as_deref(), Some("7"));
     {
         let histories = resumed.history.lock().unwrap();
-        assert_eq!(histories.len(), 2);
+        assert_eq!(histories.len(), 3);
         assert!(
             serde_json::to_string(&histories[0])
                 .unwrap()

@@ -118,7 +118,7 @@ impl ChatService {
     ) -> Result<Vec<(String, String)>, AppError> {
         let mut result = self.message_repo.db().query(
             "SELECT meta::id(id) AS chat_id, type::record('chat',meta::id(id)).user_id AS user_id
-             FROM chat_session WHERE (recoverable=true OR recoverable IS NONE) AND meta::id(id) > $after
+             FROM chat_session WHERE type::record('chat',meta::id(id)).task_id IS NONE AND (recoverable=true OR recoverable IS NONE) AND meta::id(id) > $after
              ORDER BY chat_id LIMIT 100"
         ).bind(("after",after.to_owned())).await.map_err(super::db_err)?;
         #[derive(SurrealValue)]

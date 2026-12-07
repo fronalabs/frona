@@ -950,7 +950,7 @@ impl Harness {
         }
     }
 
-    async fn finalize(
+    pub(super) async fn finalize(
         &self,
         message_id: &str,
         user_id: &str,

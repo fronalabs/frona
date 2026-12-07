@@ -36,12 +36,6 @@ pub(crate) fn quarantine_filter(task: &Task) -> Option<crate::tool::registry::To
     Some(ToolFilter::AllowList(QUARANTINED_TASK_TOOLS))
 }
 
-/// Currently quarantine-only. The universal task-execution deny lives in
-/// `ChatSessionContext::build` so every entry point gets it.
-fn tool_filters_for_task(task: &Task) -> Vec<crate::tool::registry::ToolFilter> {
-    quarantine_filter(task).into_iter().collect()
-}
-
 pub enum TaskLifecycleEvent {
     Completion {
         status: TaskStatus,
@@ -215,6 +209,7 @@ pub struct TaskExecutor {
 /// doesn't leak the slot. The actual `remove` runs in a `tokio::spawn` because
 /// `Mutex` is async.
 struct ActiveGuard {
+    interrupted: Option<(Arc<crate::agent::harness::Harness>, String)>,
     map: Arc<Mutex<HashMap<String, CancellationToken>>>,
     key: String,
     execution_lock: Option<OwnedMutexGuard<()>>,
@@ -225,7 +220,15 @@ impl Drop for ActiveGuard {
         let map = self.map.clone();
         let key = std::mem::take(&mut self.key);
         let execution_lock = self.execution_lock.take();
+        let interrupted = self.interrupted.take();
         tokio::spawn(async move {
+            if let Some((harness, id)) = interrupted
+                && let Ok(Some(task)) = harness.task_service.find_by_id(&id).await
+                && let Some(chat) = task.chat_id
+                && let Err(error) = harness.interrupt_task_session(&task.user_id, &chat).await
+            {
+                tracing::warn!(%error, task_id = %id, "Failed to release aborted task session");
+            }
             map.lock().await.remove(&key);
             // Release the execution lock only after the old slot is gone.
             drop(execution_lock);
@@ -413,7 +416,8 @@ impl TaskExecutor {
             active.insert(key.clone(), cancel_token.clone());
         }
 
-        let _guard = ActiveGuard {
+        let mut guard = ActiveGuard {
+            interrupted: Some((self.harness.clone(), task.id.clone())),
             map: self.active_tasks.clone(),
             key,
             execution_lock: Some(execution_lock),
@@ -453,7 +457,9 @@ impl TaskExecutor {
         );
         // Recovery can await tasks directly. Keep the execution state off the
         // recovery caller's future while model observers perform database work.
-        Box::pin(self.execute_task(task, cancel_token)).await
+        let result = Box::pin(self.execute_task(task, cancel_token)).await;
+        guard.interrupted = None;
+        result
     }
 
     pub async fn cancel_task(&self, task_id: &str) -> bool {
@@ -489,6 +495,17 @@ impl TaskExecutor {
             hit
         };
 
+        if let Some(chat) = &task.chat_id {
+            match self.harness.managed_chat_session(&task.user_id, chat).await {
+                Ok(Some(session)) => {
+                    if let Some(turn) = session.current_turn_id().await {
+                        signalled |= session.cancel_turn(&turn).await.is_ok();
+                    }
+                }
+                Err(error) => tracing::warn!(%error, task_id, "Failed to cancel task session"),
+                Ok(None) => {}
+            }
+        }
         // Cron templates aren't in active_tasks themselves; only their CronRun
         // children are. Each cancelled run's tokio::spawn cleans itself up.
         if matches!(task.kind, TaskKind::Cron { .. })
@@ -559,225 +576,237 @@ impl TaskExecutor {
             .mark_in_progress(&task_id, Some(&chat_id))
             .await?;
 
-        self.save_initial_message_if_needed(&task, &chat_id).await?;
-
-        let budget = Arc::new(frona_harness::harness::budget::DefaultBudget::default());
-        for turn in 0..MAX_TASK_RETRIES {
-            if cancel_token.is_cancelled() {
-                self.handle_cancelled(&task).await?;
-                return Ok(());
-            }
-            let response = match self
-                .harness
-                .chat_service
-                .find_paused_message_for_chat(&chat_id)
-                .await?
-            {
-                Some(message) => Some(message),
-                None => {
-                    self.harness
-                        .chat_service
-                        .find_executing_message_for_chat(&chat_id)
-                        .await?
-                }
+        // Pre-session chats may have a pending provider call that only their original
+        // driver can settle. Finish that execution before adopting its transcript.
+        let service = &self.harness.chat_service;
+        if !service.has_chat_session(&chat_id).await? {
+            let pending = match service.find_paused_message_for_chat(&chat_id).await? {
+                Some(row) => Some(row),
+                None => service.find_executing_message_for_chat(&chat_id).await?,
             };
-            if let Some(mut response) = response
-                && self
-                    .harness
-                    .chat_service
-                    .restore_external_wait(&mut response)
+            if let Some(row) = pending
+                && !self
+                    .drain_legacy_task(&task, &chat_id, row, &cancel_token)
                     .await?
-                    .is_some()
             {
                 return Ok(());
-            }
-            // Check for unprocessed lifecycle events (crash recovery)
-            if let Some(action) = self.find_lifecycle_event(&chat_id).await {
-                self.handle_lifecycle_action(&task, &chat_id, action)
-                    .await?;
-                return Ok(());
-            }
-
-            let continuation_prompt = if turn > 0 {
-                self.harness.prompts.read("TASK_CONTINUATION.md")
-            } else {
-                None
-            };
-
-            let agent_msg_id = match self
-                .harness
-                .chat_service
-                .find_executing_message_for_chat(&chat_id)
-                .await
-            {
-                Ok(Some(msg)) => msg.id,
-                _ => {
-                    let msg = self
-                        .harness
-                        .chat_service
-                        .save_task_message(
-                            &task,
-                            Message::builder(&chat_id, MessageRole::Agent, String::new())
-                                .agent_id(task.agent_id.clone())
-                                .status(MessageStatus::Executing)
-                                .build(),
-                        )
-                        .await?;
-                    msg.id
-                }
-            };
-
-            let builder = Box::new(TaskConversationBuilder {
-                user_service: self.harness.user_service.clone(),
-                storage_service: self.harness.storage_service.clone(),
-                agent_service: self.harness.agent_service.clone(),
-                continuation_prompt: continuation_prompt.clone(),
-            });
-            let filters = tool_filters_for_task(&task);
-            // Embedded tool-history queries run on their caller's stack. Poll
-            // the model loop separately from the task recovery call chain.
-            let harness = self.harness.clone();
-            let user = task.user_id.clone();
-            let chat = chat_id.clone();
-            let message = agent_msg_id.clone();
-            let cancel = cancel_token.clone();
-            let controls = crate::inference::RuntimeControls::new(budget.clone());
-            let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-                harness
-                    .run_loop(
-                        &user, &chat, &message, cancel, builder, &filters, None, controls,
-                    )
-                    .await
-            }));
-            let result = worker
-                .await
-                .map_err(|e| AppError::Internal(format!("Task model loop interrupted: {e}")))?;
-
-            match result {
-                Ok(crate::agent::harness::AgentLoopOutcome {
-                    inference,
-                    mut response,
-                }) => match inference {
-                    InferenceResponse::Completed {
-                        text,
-                        attachments,
-                        lifecycle_event,
-                        reasoning,
-                        ..
-                    } => {
-                        response.content = text;
-                        response.attachments = attachments;
-                        response.reasoning = reasoning;
-                        self.harness
-                            .chat_service
-                            .complete_agent_message(response)
-                            .await?;
-
-                        if cancel_token.is_cancelled() {
-                            self.handle_cancelled(&task).await?;
-                            return Ok(());
-                        }
-                        if let Some(event) = lifecycle_event {
-                            let action = self.lifecycle_action_from_event(event);
-                            self.handle_lifecycle_action(&task, &chat_id, action)
-                                .await?;
-                            return Ok(());
-                        }
-
-                        if let Some(action) = self.find_lifecycle_event(&chat_id).await {
-                            self.handle_lifecycle_action(&task, &chat_id, action)
-                                .await?;
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    InferenceResponse::ExternalToolPending { tool_calls, .. } => {
-                        if response.status != Some(MessageStatus::Paused) {
-                            self.harness
-                                .chat_service
-                                .pause_agent_message(
-                                    response,
-                                    crate::inference::tool_loop::PauseReason::Hitl,
-                                    tool_calls,
-                                )
-                                .await?;
-                        }
-                        // Exit cleanly. The HITL-resolve handler will respawn
-                        // this task via `run_task` once the human resolves.
-                        return Ok(());
-                    }
-                    InferenceResponse::Shutdown {
-                        text,
-                        attachments,
-                        reasoning,
-                    } => {
-                        response.content = text;
-                        response.attachments = attachments;
-                        response.reasoning = reasoning;
-                        self.harness
-                            .chat_service
-                            .save_updated_message(&response)
-                            .await?;
-                        return Ok(());
-                    }
-                    InferenceResponse::Incomplete {
-                        reason,
-                        text,
-                        attachments,
-                        reasoning,
-                    } => {
-                        response.content = text;
-                        response.attachments = attachments;
-                        response.reasoning = reasoning;
-                        let error = AppError::Inference(Box::new(
-                            frona_harness::inference::InferenceError::Stop(reason),
-                        ));
-                        self.harness
-                            .chat_service
-                            .fail_agent_message(response, (&error).into())
-                            .await?;
-                        self.handle_error(&task, &error).await?;
-                        return Ok(());
-                    }
-                    InferenceResponse::Cancelled(text) => {
-                        response.content = text;
-                        self.harness
-                            .chat_service
-                            .cancel_agent_message(response)
-                            .await?;
-                        self.handle_cancelled(&task).await?;
-                        return Ok(());
-                    }
-                    InferenceResponse::Handled => {
-                        // Command dispatch already finalized the response.
-                        // Treat as a no-op turn end — let the task continue or wrap up.
-                        return Ok(());
-                    }
-                },
-                Err(e) => {
-                    if let Ok(msg) = self
-                        .harness
-                        .chat_service
-                        .get_message(&task.user_id, &agent_msg_id)
-                        .await
-                    {
-                        self.harness
-                            .chat_service
-                            .fail_agent_message(msg, (&e).into())
-                            .await?;
-                    }
-                    self.handle_error(&task, &e).await?;
-                    return Ok(());
-                }
             }
         }
+        let result = Box::pin(self.run_task_session(&task, &chat_id, &cancel_token, None)).await;
+        if let Err(error) = result {
+            if self.harness.shutdown_token.is_cancelled() {
+                return Ok(());
+            }
+            if cancel_token.is_cancelled() {
+                return self.handle_cancelled(&task).await;
+            }
+            if matches!(error, AppError::Conflict(_)) {
+                return Err(error);
+            }
+            self.handle_error(&task, &error).await?;
+        }
+        Ok(())
+    }
 
-        let error = AppError::Inference(Box::new(frona_harness::inference::InferenceError::Stop(
-            frona_harness::harness::execution::ExecutionStop::Stopped(
-                "maximum task continuation turns reached without a lifecycle result".into(),
-            ),
-        )));
-        self.handle_error(&task, &error).await
+    async fn run_task_session(
+        &self,
+        task: &Task,
+        chat_id: &str,
+        cancel: &CancellationToken,
+        injected: Option<String>,
+    ) -> Result<(), AppError> {
+        use frona_harness::session::TurnResult;
+        let session = self.harness.open_task_session(task, chat_id).await?;
+        let service = &self.harness.chat_service;
+        let signal_request = match &task.kind {
+            TaskKind::Signal {
+                evaluation_count, ..
+            } => Some(format!("signal:{}:{evaluation_count}", task.id)),
+            _ => None,
+        };
+        let first_history = session.history().await;
+        let injected_run = injected.is_some()
+            || signal_request.as_ref().is_some_and(|request| {
+                first_history
+                    .turns
+                    .iter()
+                    .any(|turn| &turn.request_id == request)
+            });
+        let mut injected = injected;
+        let run = task.run_at.map(|at| at.to_rfc3339()).unwrap_or_default();
+        for attempt in 0..MAX_TASK_RETRIES {
+            if cancel.is_cancelled() {
+                return self.handle_cancelled(task).await;
+            }
+            let history = session.history().await;
+            let request = if injected_run {
+                signal_request
+                    .clone()
+                    .unwrap_or_else(|| uuid::Uuid::now_v7().to_string())
+            } else {
+                format!("task:{}:{run}:{attempt}", task.id)
+            };
+            let prior = history.turns.iter().find(|t| t.request_id == request);
+            let turn = if let Some(prior) = prior {
+                session.turn(&prior.id).await
+            } else {
+                let row = if let Some(text) = injected.take() {
+                    Some(Message::builder(chat_id, MessageRole::System, text).build())
+                } else if history.turns.is_empty() && history.archive.rows.is_empty() {
+                    let agent = match &task.kind {
+                        TaskKind::Delegation {
+                            source_agent_id, ..
+                        } => source_agent_id,
+                        _ => &task.agent_id,
+                    };
+                    Some(
+                        Message::builder(chat_id, MessageRole::Agent, task.description.clone())
+                            .agent_id(agent.clone())
+                            .build(),
+                    )
+                } else {
+                    None
+                };
+                let prompt = self
+                    .harness
+                    .prompts
+                    .read("TASK_CONTINUATION.md")
+                    .unwrap_or_else(|| "Continue the task.".into());
+                let mut input = service.task_input(task, chat_id, row, prompt).await?;
+                input.request_id = request;
+                session.queue(input).await
+            }
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+            let result = tokio::select! {
+                biased;
+                _ = self.harness.shutdown_token.cancelled() => {
+                    session.shutdown(std::time::Duration::from_secs(5)).await.map_err(|e| AppError::Internal(e.to_string()))?;
+                    return Ok(());
+                },
+                _ = cancel.cancelled() => {
+                    if !turn.status().await.map_err(|e| AppError::Internal(e.to_string()))?.terminal() { let _ = turn.cancel().await; }
+                    return self.handle_cancelled(task).await;
+                }
+                result = turn.wait() => result.map_err(|e| AppError::Internal(e.to_string()))?,
+            };
+            if matches!(result, TurnResult::NeedsInput { .. }) {
+                return Ok(());
+            }
+            if matches!(result, TurnResult::Cancelled) {
+                return self.handle_cancelled(task).await;
+            }
+            // A task tool's accepted result belongs to this assistant message,
+            // even if the model subsequently fails while composing its reply.
+            if let Some(id) = session
+                .history()
+                .await
+                .turns
+                .iter()
+                .find(|t| t.id == turn.id())
+                .and_then(|t| t.assistant_message_id.clone())
+                && let Some(event) = service
+                    .get_tool_calls_by_message(&id)
+                    .await?
+                    .into_iter()
+                    .filter(|call| call.success)
+                    .find_map(|call| call.task_event)
+            {
+                return self
+                    .handle_lifecycle_action(task, chat_id, self.lifecycle_action_from_event(event))
+                    .await;
+            }
+            match result {
+                TurnResult::Completed { .. } if !injected_run => continue,
+                TurnResult::Failed { reason } => return Err(AppError::Internal(reason)),
+                _ => return Ok(()),
+            }
+        }
+        Err(AppError::Internal(
+            "maximum task continuation turns reached without a lifecycle result".into(),
+        ))
+    }
+
+    /// Return true when the old turn settled and its next input can use the SDK.
+    async fn drain_legacy_task(
+        &self,
+        task: &Task,
+        chat_id: &str,
+        mut row: Message,
+        cancel: &CancellationToken,
+    ) -> Result<bool, AppError> {
+        if self
+            .harness
+            .chat_service
+            .restore_external_wait(&mut row)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        if let Some(action) = self.find_lifecycle_event(chat_id).await {
+            self.handle_lifecycle_action(task, chat_id, action).await?;
+            return Ok(false);
+        }
+        let builder = Box::new(TaskConversationBuilder {
+            user_service: self.harness.user_service.clone(),
+            storage_service: self.harness.storage_service.clone(),
+            agent_service: self.harness.agent_service.clone(),
+            continuation_prompt: None,
+        });
+        let h = self.harness.clone();
+        let user = task.user_id.clone();
+        let chat = chat_id.to_owned();
+        let message = row.id.clone();
+        let token = cancel.clone();
+        let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            h.run_loop(
+                &user,
+                &chat,
+                &message,
+                token,
+                builder,
+                &[],
+                None,
+                Default::default(),
+            )
+            .await
+        }));
+        let outcome = worker
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut action = None;
+        let mut failure = None;
+        let mut cancelled = cancel.is_cancelled();
+        let mut settled = false;
+        match &outcome {
+            Ok(result) => match &result.inference {
+                InferenceResponse::Completed {
+                    lifecycle_event, ..
+                } => {
+                    action = lifecycle_event
+                        .clone()
+                        .map(|event| self.lifecycle_action_from_event(event));
+                    settled = true;
+                }
+                InferenceResponse::Incomplete { reason, .. } => failure = Some(reason.to_string()),
+                InferenceResponse::Cancelled(_) => cancelled = true,
+                _ => {}
+            },
+            Err(error) => failure = Some(error.to_string()),
+        }
+        self.harness
+            .finalize(&row.id, &task.user_id, outcome)
+            .await?;
+        if cancelled {
+            self.handle_cancelled(task).await?;
+        } else if let Some(reason) = failure {
+            self.handle_error(task, &AppError::Internal(reason)).await?;
+        } else if let Some(action) = action {
+            self.handle_lifecycle_action(task, chat_id, action).await?;
+        } else {
+            return Ok(settled);
+        }
+        Ok(false)
     }
 
     async fn find_lifecycle_event(&self, chat_id: &str) -> Option<LifecycleAction> {
@@ -936,176 +965,28 @@ impl TaskExecutor {
         task: &Task,
         system_message: String,
     ) -> Result<(), AppError> {
-        let mut task_for_chat = task.clone();
-        let was_unset = task_for_chat.chat_id.is_none();
-        let chat_id = self.ensure_task_chat(&mut task_for_chat).await?;
+        let _owner = self.execution_lock(&task.id).await.lock_owned().await;
+        let mut current = self
+            .harness
+            .task_service
+            .find_by_id(&task.id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Task".into()))?;
+        if !matches!(current.status, TaskStatus::Pending | TaskStatus::InProgress) {
+            return Ok(());
+        }
+        let was_unset = current.chat_id.is_none();
+        let chat_id = self.ensure_task_chat(&mut current).await?;
         if was_unset {
-            // ensure_task_chat populated chat_id on the local clone; persist
-            // it so subsequent calls reuse C₂ instead of creating a new chat.
-            self.harness.task_service.save(&task_for_chat).await?;
+            self.harness.task_service.save(&current).await?;
         }
-
-        self.harness
-            .chat_service
-            .save_task_message(
-                &task_for_chat,
-                Message::builder(&chat_id, MessageRole::System, system_message).build(),
-            )
-            .await?;
-
-        let agent_msg = self
-            .harness
-            .chat_service
-            .save_task_message(
-                &task_for_chat,
-                Message::builder(&chat_id, MessageRole::Agent, String::new())
-                    .agent_id(task_for_chat.agent_id.clone())
-                    .status(MessageStatus::Executing)
-                    .build(),
-            )
-            .await?;
-        let agent_msg_id = agent_msg.id.clone();
-        let cancel_token = CancellationToken::new();
-
-        let builder = Box::new(TaskConversationBuilder {
-            user_service: self.harness.user_service.clone(),
-            storage_service: self.harness.storage_service.clone(),
-            agent_service: self.harness.agent_service.clone(),
-            continuation_prompt: None,
-        });
-        let filters = tool_filters_for_task(task);
-        let outcome = self
-            .harness
-            .run_loop(
-                &task.user_id,
-                &chat_id,
-                &agent_msg_id,
-                cancel_token,
-                builder,
-                &filters,
-                None,
-                Default::default(),
-            )
-            .await;
-
-        // Signal tasks complete via tool call, not System MessageEvent.
-        let lifecycle_event;
-        match outcome {
-            Ok(crate::agent::harness::AgentLoopOutcome {
-                inference,
-                mut response,
-            }) => match inference {
-                InferenceResponse::Completed {
-                    text,
-                    attachments,
-                    reasoning,
-                    lifecycle_event: lc,
-                } => {
-                    response.content = text;
-                    response.attachments = attachments;
-                    response.reasoning = reasoning;
-                    self.harness
-                        .chat_service
-                        .complete_agent_message(response)
-                        .await?;
-                    lifecycle_event = lc;
-                }
-                InferenceResponse::Shutdown {
-                    text,
-                    attachments,
-                    reasoning,
-                } => {
-                    response.content = text;
-                    response.attachments = attachments;
-                    response.reasoning = reasoning;
-                    self.harness
-                        .chat_service
-                        .save_updated_message(&response)
-                        .await?;
-                    return Ok(());
-                }
-                InferenceResponse::Incomplete {
-                    reason,
-                    text,
-                    attachments,
-                    reasoning,
-                } => {
-                    response.content = text;
-                    response.attachments = attachments;
-                    response.reasoning = reasoning;
-                    let error = AppError::Inference(Box::new(
-                        frona_harness::inference::InferenceError::Stop(reason),
-                    ));
-                    self.harness
-                        .chat_service
-                        .fail_agent_message(response, (&error).into())
-                        .await?;
-                    return Err(error);
-                }
-                InferenceResponse::Cancelled(text) => {
-                    response.content = text.clone();
-                    self.harness
-                        .chat_service
-                        .cancel_agent_message(response)
-                        .await?;
-                    return Err(AppError::Inference(Box::new(
-                        frona_harness::inference::InferenceError::Cancelled(text),
-                    )));
-                }
-                InferenceResponse::ExternalToolPending { tool_calls, .. } => {
-                    if response.status != Some(MessageStatus::Paused) {
-                        self.harness
-                            .chat_service
-                            .pause_agent_message(
-                                response,
-                                crate::inference::tool_loop::PauseReason::Hitl,
-                                tool_calls,
-                            )
-                            .await?;
-                    }
-                    return Ok(());
-                }
-                InferenceResponse::Handled => return Ok(()),
-            },
-            Err(e) => {
-                if let Ok(msg) = self
-                    .harness
-                    .chat_service
-                    .get_message(&task.user_id, &agent_msg_id)
-                    .await
-                {
-                    let _ = self
-                        .harness
-                        .chat_service
-                        .fail_agent_message(msg, (&e).into())
-                        .await;
-                }
-                tracing::warn!(
-                    task_id = %task.id,
-                    error = %e,
-                    "Agent failed during injected-message run"
-                );
-                return Err(e);
-            }
-        }
-
-        let action = if let Some(event) = lifecycle_event {
-            Some(self.lifecycle_action_from_event(event))
-        } else {
-            self.find_lifecycle_event(&chat_id).await
-        };
-
-        if let Some(action) = action
-            && let Err(e) = self.handle_lifecycle_action(task, &chat_id, action).await
-        {
-            tracing::warn!(
-                task_id = %task.id,
-                error = %e,
-                "Failed to apply lifecycle action after injected-message run"
-            );
-        }
-
-        Ok(())
+        Box::pin(self.run_task_session(
+            task,
+            &chat_id,
+            &CancellationToken::new(),
+            Some(system_message),
+        ))
+        .await
     }
 
     pub async fn ensure_task_chat(&self, task: &mut Task) -> Result<String, AppError> {

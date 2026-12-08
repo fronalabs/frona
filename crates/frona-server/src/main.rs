@@ -228,32 +228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     scheduler.start();
     info!(poll_secs = config.scheduler.poll_secs, "Scheduler started");
 
-    let cors = config.server.cors_origins.as_deref().map(|origins_str| {
-        let origins: Vec<String> = origins_str
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .collect();
-        info!(?origins, "CORS enabled");
-        CorsLayer::new()
-            .allow_origin(AllowOrigin::predicate(move |origin, _| {
-                let origin = origin.to_str().unwrap_or_default();
-                origins.iter().any(|allowed| allowed == origin)
-            }))
-            .allow_methods([
-                Method::GET,
-                Method::POST,
-                Method::PUT,
-                Method::PATCH,
-                Method::DELETE,
-                Method::OPTIONS,
-            ])
-            .allow_headers([
-                HeaderName::from_static("content-type"),
-                HeaderName::from_static("authorization"),
-            ])
-            .expose_headers([HeaderName::from_static("content-disposition")])
-            .allow_credentials(true)
-    });
+    let cors = config.server.cors_origins.as_deref().map(cors_layer);
 
     let has_users = state.user_service.has_users().await.unwrap_or(true);
     if !has_users && !frona::auth::can_create_users(&config) {
@@ -431,5 +406,89 @@ async fn html_fallback(static_dir: PathBuf, path: String) -> impl IntoResponse {
     match tokio::fs::read_to_string(&not_found).await {
         Ok(contents) => (StatusCode::NOT_FOUND, Html(contents)).into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn cors_layer(origins_str: &str) -> CorsLayer {
+    let origins: Vec<String> = origins_str
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .collect();
+    info!(?origins, "CORS enabled");
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin, _| {
+            let origin = origin.to_str().unwrap_or_default();
+            origins.iter().any(|allowed| allowed == origin)
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            HeaderName::from_static("content-type"),
+            HeaderName::from_static("authorization"),
+            HeaderName::from_static("idempotency-key"),
+        ])
+        .expose_headers([HeaderName::from_static("content-disposition")])
+        .allow_credentials(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, header},
+        routing::post,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn browser_can_preflight_an_idempotent_chat_post() {
+        let origin = "http://localhost:3000";
+        let path = "/api/chats/test/messages/stream";
+        let app = Router::new()
+            .route(path, post(|| async {}))
+            .layer(cors_layer(origin));
+        let headers = ["authorization", "content-type", "idempotency-key"];
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri(path)
+                    .header(header::ORIGIN, origin)
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, headers.join(","))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let allowed = response.headers();
+        assert_eq!(allowed[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+        assert!(
+            allowed[header::ACCESS_CONTROL_ALLOW_METHODS]
+                .to_str()
+                .unwrap()
+                .split(',')
+                .any(|method| method.trim() == "POST")
+        );
+        let allowed_headers = allowed[header::ACCESS_CONTROL_ALLOW_HEADERS]
+            .to_str()
+            .unwrap();
+        for header in headers {
+            assert!(
+                allowed_headers
+                    .split(',')
+                    .any(|value| value.trim().eq_ignore_ascii_case(header)),
+                "preflight must allow {header}"
+            );
+        }
     }
 }

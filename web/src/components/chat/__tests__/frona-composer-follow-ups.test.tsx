@@ -133,6 +133,7 @@ it.each(["steer", "queue"])(
     await waitFor(() =>
       expect(runtime.thread.composer.getState().text).toBe(""),
     );
+    await waitFor(() => expect(screen.getByRole("textbox")).not.toHaveTextContent("inspect"));
     expect(screen.getByLabelText("Pending follow-ups")).toHaveTextContent(
       "inspect",
     );
@@ -262,7 +263,7 @@ it("opens a new chat for /clear while the current turn is running", async () => 
   expect(mocks.stop).not.toHaveBeenCalled();
 });
 
-it("restores A's redirect to C and the queued B from the reconnect snapshot", async () => {
+it("restores active follow-ups on reconnect and clears them as their turns finish", async () => {
   const callbacks = new Set<() => void>();
   const reconnect = () => callbacks.forEach(callback => callback());
   const listener = vi.spyOn(sseBus, "onReconnect").mockImplementation(fn => {
@@ -286,5 +287,34 @@ it("restores A's redirect to C and the queued B from the reconnect snapshot", as
     await act(async () => reconnect());
     expect(screen.getByText("build → inspect")).toBeVisible();
     expect(screen.getByLabelText("Pending follow-ups")).toHaveTextContent("Queued · B");
+    // C finishes and the queued B starts. The journal retains the handoff.
+    const completed = { Completed: { answer: "done" } };
+    const turns = [
+      snapshot.turns[0],
+      { id: "C", content: "inspect", state: completed },
+      { id: "B", content: "B", state: "Active" },
+    ];
+    const delivered = { ...snapshot, cursor: 15, active_turn: "B", turns, pending: [] };
+    mocks.get.mockImplementation(path =>
+      path.endsWith("follow-ups") ? Promise.resolve(delivered) : previous(path)
+    );
+    await act(async () => sseBus["dispatchChat"]("chat", {
+      type: "session_changed", sessionId: snapshot.session_id, cursor: delivered.cursor,
+    }));
+    expect(screen.queryByText("build → inspect")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Pending follow-ups")).not.toBeInTheDocument();
+
+    const idle = {
+      ...delivered,
+      cursor: 16,
+      active_turn: null,
+      turns: turns.map(turn => turn.id === "B" ? { ...turn, state: completed } : turn),
+    };
+    mocks.get.mockImplementation(path =>
+      path.endsWith("follow-ups") ? Promise.resolve(idle) : previous(path)
+    );
+    await act(async () => reconnect());
+    expect(screen.queryByText("build → inspect")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Pending follow-ups")).not.toBeInTheDocument();
   } finally { listener.mockRestore(); }
 });

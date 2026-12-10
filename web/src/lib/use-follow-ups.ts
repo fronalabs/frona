@@ -32,6 +32,24 @@ interface Attempt {
   acknowledge: () => Promise<void>;
 }
 
+function activeRedirects({ active_turn, turns = [] }: FollowUpStatus) {
+  const redirects: { id: string; from?: string; to?: string }[] = [];
+  if (!active_turn) return redirects;
+
+  // Handoffs point forward in admission order. Walk back from the current turn.
+  let successor: SessionTurn | undefined;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i];
+    if (turn.id === active_turn) {
+      successor = turn;
+    } else if (successor && typeof turn.state === "object" && turn.state.Redirected?.to === successor.id) {
+      redirects.push({ id: turn.id, from: turn.content, to: successor.content });
+      successor = turn;
+    }
+  }
+  return redirects.reverse();
+}
+
 const lifecycleEvents = new Set([
   "inference_done",
   "inference_start",
@@ -181,11 +199,7 @@ export function useFollowUps(chatId: string | undefined, running: boolean) {
     });
   }
   return {
-    redirects: (status.turns ?? []).flatMap(turn => {
-      const to = typeof turn.state === "object" && turn.state.Redirected?.to;
-      const successor = to && status.turns?.find(t => t.id === to);
-      return successor ? [{ id: turn.id, from: turn.content, to: successor.content }] : [];
-    }),
+    redirects: activeRedirects(status),
     active: status.active_turn,
     pending: status.pending ?? [],
     sending,

@@ -14,11 +14,11 @@ unzip=6.0-28+deb12u1
 xz-utils=5.4.1-1+deb12u2
 zip=3.0-13+deb12u1
 
-imagemagick-6.q16=8:6.9.11.60+dfsg-1.6+deb12u15
+imagemagick-6.q16=8:6.9.11.60+dfsg-1.6+deb12u16
 libjpeg62-turbo=1:2.1.5-2
 libopenjp2-7=2.5.0-2+deb12u3
 librsvg2-bin=2.54.7+dfsg-1~deb12u2
-libheif1=1.15.1-1+deb12u1
+libheif1=1.15.1-1+deb12u3
 libdjvulibre21=3.5.28-2.2~deb12u1
 
 libpq5=15.20-0+deb12u1
@@ -29,7 +29,7 @@ gnupg=2.2.40-1.1+deb12u2
 
 jq=1.6-2.1+deb12u3
 file=1:5.44-3
-patch=2.7.6-7
+patch=2.7.6-7+deb12u1
 procps=2:4.0.2-3
 sensible-utils=0.0.17+nmu1
 rsync=3.5.0+ds1-0+deb12u1

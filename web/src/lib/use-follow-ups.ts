@@ -173,6 +173,12 @@ export function useFollowUps(chatId: string | undefined, running: boolean) {
     void refresh();
   }, [running, refresh]);
 
+  // The server also reports a suspended approval as active_turn so clients
+  // can address it. Only a running turn offers the composer delivery controls.
+  const active = status.turns
+    ? status.turns.find(turn => turn.id === status.active_turn && turn.state === "Active")?.id
+    : status.active_turn;
+
   async function submit(
     delivery: Delivery,
     content: string,
@@ -181,7 +187,7 @@ export function useFollowUps(chatId: string | undefined, running: boolean) {
     acknowledge: Attempt["acknowledge"],
   ) {
     if (ambiguous.current?.draft === draft) return transmit(ambiguous.current);
-    if (!status.active_turn) {
+    if (!active) {
       setError("The target turn has finished.");
       void refresh();
       return;
@@ -189,7 +195,7 @@ export function useFollowUps(chatId: string | undefined, running: boolean) {
     await transmit({
       input: {
         request_id: crypto.randomUUID(),
-        target: status.active_turn,
+        target: active,
         content,
         attachments,
         delivery,
@@ -200,7 +206,7 @@ export function useFollowUps(chatId: string | undefined, running: boolean) {
   }
   return {
     redirects: activeRedirects(status),
-    active: status.active_turn,
+    active,
     pending: status.pending ?? [],
     sending,
     submit,

@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   get: vi.fn(),
   upload: vi.fn(),
   stop: vi.fn(),
+  sendMessage: vi.fn(),
   push: vi.fn(),
 }));
 vi.mock("@/lib/api-client", async (original) => ({
@@ -28,6 +29,7 @@ vi.mock("@/lib/api-client", async (original) => ({
   api: { post: mocks.post, get: mocks.get },
   uploadFile: mocks.upload,
   cancelGeneration: mocks.stop,
+  sendMessage: mocks.sendMessage,
 }));
 vi.mock("@/lib/format-time", () => ({
   computeTimeMarkers: () => new Map(),
@@ -246,8 +248,30 @@ it("blocks a second send when Done arrives before the acknowledgment", async () 
 });
 
 
+it.each([
+  { active_turn: null, turns: [{ id: "A", state: { Completed: { answer: "done" } } }] },
+  { active_turn: "A", turns: [{ id: "A", state: { Suspended: { request_id: "approval" } } }] },
+])("returns to ordinary Send when no turn is running ($active_turn)", async snapshot => {
+  render(<Harness />);
+  const selector = await screen.findByLabelText("Follow-up behavior");
+  fireEvent.change(selector, { target: { value: "queue" } });
+  const previous = mocks.get.getMockImplementation()!;
+  mocks.get.mockImplementation(path => path.endsWith("follow-ups")
+    ? Promise.resolve({ ...snapshot, pending: [], session_id: "session", cursor: 2 })
+    : previous(path));
+  await act(async () => sseBus["dispatchChat"]("chat", {
+    type: "session_changed", sessionId: "session", cursor: 2,
+  }));
+  expect(screen.queryByLabelText("Follow-up behavior")).not.toBeInTheDocument();
+  act(() => runtime.thread.composer.setText("next message"));
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledWith(
+    "chat", { content: "next message" }, expect.any(String),
+  ));
+  expect(mocks.post).not.toHaveBeenCalled();
+});
+
 it("opens a new chat for /clear while the current turn is running", async () => {
-  active = "";
   let finish!: (value: { id: string }) => void;
   mocks.post.mockReturnValue(new Promise(resolve => { finish = resolve; }));
   render(<Harness />);

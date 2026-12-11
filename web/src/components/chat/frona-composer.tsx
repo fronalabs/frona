@@ -127,7 +127,7 @@ function ChatComposer({
   const followUps = useFollowUps(chatCtx?.chatId, threadRunning);
   const draft = useAuiState(s => JSON.stringify([delivery, s.composer.text, s.composer.attachments.map(a => a.id)]));
   const retrying = draft === followUps.retryDraft;
-  const followUpMode = !!chatCtx?.chatId && (threadRunning || !!followUps.active || retrying);
+  const followUpMode = !!followUps.active;
   const hasDraft = useAuiState(s => !!s.composer.text.trim() || s.composer.attachments.length > 0);
 
   const slashAdapter = useFronaTriggerAdapter(commands, "slash");
@@ -295,7 +295,7 @@ function ChatComposer({
               setAttachmentError("Wait for the upload to finish before sending.");
               return;
             }
-            if ((!followUpMode && (threadRunning || !composerRuntime.getState().canSend))) return;
+            if (!followUpMode && !retrying && !composerRuntime.getState().canSend) return;
             const state = composerRuntime.getState();
             if (!text && !state.attachments.length) return;
             let backendAttachments: Attachment[];
@@ -306,7 +306,7 @@ function ChatComposer({
               return;
             }
             setAttachmentError(null);
-            if (followUpMode) {
+            if (followUpMode || retrying) {
               await followUps.submit(delivery, text, backendAttachments, draft, async () => {
                 const current = composerRuntime.getState();
                 if (current.text !== state.text || current.attachments.length !== state.attachments.length ||
@@ -436,22 +436,22 @@ function ChatComposer({
                     <option value="queue">Queue</option>
                   </select>
                   <button type="submit" aria-label={delivery === "steer" ? "Steer agent" : "Queue message"}
-                    disabled={!localCommand && ((!followUps.active && !retrying) || !hasDraft || attachmentsPending || followUps.sending)}
+                    disabled={!localCommand && (!hasDraft || attachmentsPending || followUps.sending)}
                     className="rounded-lg p-1.5 text-text-secondary disabled:opacity-50">
                     <PaperAirplaneIcon className="h-5 w-5" />
                   </button>
                 </>
               )}
-              {!followUpMode && <ThreadPrimitive.If running={false}>
+              {!followUpMode && (
                   <button
                     type="submit"
-                    aria-label="Send message"
-                    disabled={!currentPendingTool && !localCommand && (followUps.sending || attachmentsPending || !canSend)}
+                    aria-label={retrying ? "Retry message" : "Send message"}
+                    disabled={!currentPendingTool && !localCommand && (followUps.sending || attachmentsPending || (!retrying && !canSend))}
                     className="shrink-0 rounded-lg p-1.5 text-text-secondary hover:text-text-primary transition"
                   >
                     <PaperAirplaneIcon className="h-5 w-5" />
                   </button>
-              </ThreadPrimitive.If>}
+              )}
               </>
               )}
             </div>

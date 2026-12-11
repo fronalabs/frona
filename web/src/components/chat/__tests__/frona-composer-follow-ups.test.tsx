@@ -100,20 +100,27 @@ it.each(["steer", "queue"])(
     };
     mocks.upload.mockResolvedValue(attachment);
     render(<Harness />);
-    await screen.findByRole("combobox", { name: "Follow-up behavior" });
+    await screen.findByRole("button", { name: "Stop" });
     await act(() =>
       runtime.thread.composer.addAttachment(
         new File(["x"], "build.log", { type: "text/plain" }),
       ),
     );
     act(() => runtime.thread.composer.setText("inspect"));
-    fireEvent.change(screen.getByLabelText("Follow-up behavior"), {
-      target: { value: mode },
-    });
+    const steer = await screen.findByRole("radio", { name: "Steer" });
+    const queue = screen.getByRole("radio", { name: "Queue" });
+    expect(steer).toBeChecked();
+    expect(queue).not.toBeChecked();
+    expect(screen.queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+    if (mode === "queue") {
+      fireEvent.click(queue);
+      expect(queue).toBeChecked();
+      expect(steer).not.toBeChecked();
+    }
     await waitFor(() =>
       expect(
         screen.getByRole("button", {
-          name: mode === "steer" ? "Steer agent" : "Queue message",
+          name: "Send message",
         }),
       ).toBeEnabled(),
     );
@@ -139,6 +146,10 @@ it.each(["steer", "queue"])(
     expect(screen.getByLabelText("Pending follow-ups")).toHaveTextContent(
       "inspect",
     );
+    expect(screen.queryByRole("group", { name: "Follow-up behavior" })).not.toBeInTheDocument();
+    act(() => runtime.thread.composer.setText("another draft"));
+    expect(screen.getByRole("radio", { name: "Steer" })).toBeChecked();
+    act(() => runtime.thread.composer.setText(""));
     fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     expect(mocks.stop).toHaveBeenCalledWith("chat");
   },
@@ -156,9 +167,9 @@ it("retains a rejected draft and retries an ambiguous send using the same reques
     };
   });
   render(<Harness />);
-  await screen.findByRole("combobox", { name: "Follow-up behavior" });
+  await screen.findByRole("button", { name: "Stop" });
   act(() => runtime.thread.composer.setText("keep me"));
-  const send = screen.getByRole("button", { name: "Steer agent" });
+  const send = screen.getByRole("button", { name: "Send message" });
   await waitFor(() => expect(send).toBeEnabled());
   fireEvent.click(send);
   await screen.findByText("Target closed");
@@ -187,9 +198,9 @@ it("reconciles a lost acknowledgment on reconnect and preserves a newer draft", 
   try {
     mocks.post.mockRejectedValueOnce(new Error("Lost acknowledgment"));
     render(<Harness />);
-    await screen.findByRole("combobox", { name: "Follow-up behavior" });
+    await screen.findByRole("button", { name: "Stop" });
     act(() => runtime.thread.composer.setText("original"));
-    const send = screen.getByRole("button", { name: "Steer agent" });
+    const send = screen.getByRole("button", { name: "Send message" });
     await waitFor(() => expect(send).toBeEnabled());
     fireEvent.click(send);
     await screen.findByText("Lost acknowledgment");
@@ -215,9 +226,9 @@ it("blocks a second send when Done arrives before the acknowledgment", async () 
       }),
   );
   render(<Harness />);
-  await screen.findByRole("combobox", { name: "Follow-up behavior" });
+  await screen.findByRole("button", { name: "Stop" });
   act(() => runtime.thread.composer.setText("send once"));
-  const send = screen.getByRole("button", { name: "Steer agent" });
+  const send = screen.getByRole("button", { name: "Send message" });
   await waitFor(() => expect(send).toBeEnabled());
   fireEvent.click(send);
   active = "";
@@ -253,8 +264,9 @@ it.each([
   { active_turn: "A", turns: [{ id: "A", state: { Suspended: { request_id: "approval" } } }] },
 ])("returns to ordinary Send when no turn is running ($active_turn)", async snapshot => {
   render(<Harness />);
-  const selector = await screen.findByLabelText("Follow-up behavior");
-  fireEvent.change(selector, { target: { value: "queue" } });
+  await screen.findByRole("button", { name: "Stop" });
+  act(() => runtime.thread.composer.setText("next message"));
+  fireEvent.click(await screen.findByRole("radio", { name: "Queue" }));
   const previous = mocks.get.getMockImplementation()!;
   mocks.get.mockImplementation(path => path.endsWith("follow-ups")
     ? Promise.resolve({ ...snapshot, pending: [], session_id: "session", cursor: 2 })
@@ -262,7 +274,7 @@ it.each([
   await act(async () => sseBus["dispatchChat"]("chat", {
     type: "session_changed", sessionId: "session", cursor: 2,
   }));
-  expect(screen.queryByLabelText("Follow-up behavior")).not.toBeInTheDocument();
+  expect(screen.queryByRole("group", { name: "Follow-up behavior" })).not.toBeInTheDocument();
   act(() => runtime.thread.composer.setText("next message"));
   fireEvent.click(screen.getByRole("button", { name: "Send message" }));
   await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledWith(
@@ -275,10 +287,10 @@ it("opens a new chat for /clear while the current turn is running", async () => 
   let finish!: (value: { id: string }) => void;
   mocks.post.mockReturnValue(new Promise(resolve => { finish = resolve; }));
   render(<Harness />);
-  await screen.findByRole("combobox", { name: "Follow-up behavior" });
+  await screen.findByRole("button", { name: "Stop" });
   act(() => runtime.thread.composer.setText("/clear"));
-  await waitFor(() => expect(screen.getByRole("button", { name: "Steer agent" })).toBeEnabled());
-  const send = screen.getByRole("button", { name: "Steer agent" });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled());
+  const send = screen.getByRole("button", { name: "Send message" });
   fireEvent.click(send);
   fireEvent.click(send);
   await act(async () => finish({ id: "fresh" }));
@@ -296,7 +308,7 @@ it("restores active follow-ups on reconnect and clears them as their turns finis
   });
   try {
     render(<Harness />);
-    await screen.findByRole("combobox", { name: "Follow-up behavior" });
+    await screen.findByRole("button", { name: "Stop" });
     const snapshot = {
       session_id: "chat-session", cursor: 12, active_turn: "C",
       pending: [{input:{request_id:"queued",delivery:"queue",content:"B",attachments:[]}}],

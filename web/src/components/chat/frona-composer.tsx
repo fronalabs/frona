@@ -2,7 +2,7 @@
 
 import { useRef, useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
-import { ComposerPrimitive, ThreadPrimitive, AttachmentPrimitive, useAui, useAuiState, unstable_useTriggerPopoverScopeContextOptional } from "@assistant-ui/react";
+import { ComposerPrimitive, AttachmentPrimitive, useAui, useAuiState, unstable_useTriggerPopoverScopeContextOptional } from "@assistant-ui/react";
 import { useThreadIsRunning } from "@assistant-ui/core/react";
 import { LexicalComposerInput } from "@assistant-ui/react-lexical";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
@@ -130,6 +130,8 @@ function ChatComposer({
   const followUpMode = !!followUps.active;
   const hasDraft = useAuiState(s => !!s.composer.text.trim() || s.composer.attachments.length > 0);
 
+  if (!hasDraft && delivery !== "steer") setDelivery("steer");
+
   const slashAdapter = useFronaTriggerAdapter(commands, "slash");
   const atAdapter = useFronaTriggerAdapter(commands, "at");
 
@@ -168,6 +170,10 @@ function ChatComposer({
   const currentIndex = wizard?.currentIndex ?? 0;
   const safeIndex = Math.min(currentIndex, Math.max(0, pendingTools.length - 1));
   const currentPendingTool = !wizard?.collapsed && !wizard?.submitted ? pendingTools[safeIndex] : undefined;
+
+  const showStop = (wizard?.submitted && threadRunning) ||
+    (!currentPendingTool && !hasDraft && (followUpMode || threadRunning));
+  const showDelivery = followUpMode && hasDraft && !currentPendingTool && !showStop && !localCommand;
 
   const handleWizardAnswer = useCallback(() => {
     if (!currentPendingTool || !wizard) return;
@@ -354,7 +360,7 @@ function ChatComposer({
               <ComposerPastePlugin onAttachmentError={setAttachmentError} />
             </LexicalComposerInput>
           </div>
-          <div className="flex items-center justify-between pt-2">
+          <div className="flex items-center gap-2 pt-2">
             <div className="relative">
               <button
                 ref={menuButtonRef}
@@ -403,56 +409,41 @@ function ChatComposer({
                 </button>
               </div>
             </div>
-            <div className="flex items-center gap-1">
-              {wizard?.submitted && threadRunning ? (
+            {showDelivery && (
+              <fieldset className="inline-grid grid-cols-2 rounded-full border border-border p-0.5">
+                <legend className="sr-only">Follow-up behavior</legend>
+                {(["steer", "queue"] as const).map(mode => (
+                  <label key={mode} className="cursor-pointer">
+                    <input
+                      className="peer sr-only"
+                      type="radio"
+                      name="follow-up-delivery"
+                      value={mode}
+                      checked={delivery === mode}
+                      onChange={() => setDelivery(mode)}
+                    />
+                    <span className="flex h-6 items-center justify-center rounded-full border border-transparent px-2.5 text-xs text-text-secondary hover:text-text-primary peer-checked:border-border peer-checked:bg-surface-tertiary peer-checked:font-semibold peer-checked:text-text-primary peer-focus-visible:outline-2 peer-focus-visible:outline-accent">
+                      {mode === "steer" ? "Steer" : "Queue"}
+                    </span>
+                  </label>
+                ))}
+              </fieldset>
+            )}
+            <div className="ml-auto flex items-center gap-1">
+              {showStop ? (
                 <ComposerPrimitive.Cancel asChild>
-                  <button
-                    type="button"
-                    aria-label="Stop"
-                    className="shrink-0 rounded-lg p-1.5 text-text-secondary hover:text-text-primary transition"
-                  >
+                  <button type="button" aria-label="Stop"
+                    className="shrink-0 rounded-lg p-1.5 text-text-secondary hover:text-text-primary transition">
                     <StopIcon className="h-5 w-5" />
                   </button>
                 </ComposerPrimitive.Cancel>
               ) : (
-              <>
-              <ThreadPrimitive.If running>
-                <ComposerPrimitive.Cancel asChild>
-                  <button
-                    type="button"
-                    aria-label="Stop"
-                    className="shrink-0 rounded-lg p-1.5 text-text-secondary hover:text-text-primary transition"
-                  >
-                    <StopIcon className="h-5 w-5" />
-                  </button>
-                </ComposerPrimitive.Cancel>
-              </ThreadPrimitive.If>
-              {followUpMode && !currentPendingTool && (
-                <>
-                  <select aria-label="Follow-up behavior" value={delivery}
-                    className="rounded-lg border border-border bg-surface-secondary px-2 py-1 text-sm"
-                    onChange={event => setDelivery(event.target.value as Delivery)}>
-                    <option value="steer">Steer</option>
-                    <option value="queue">Queue</option>
-                  </select>
-                  <button type="submit" aria-label={delivery === "steer" ? "Steer agent" : "Queue message"}
-                    disabled={!localCommand && (!hasDraft || attachmentsPending || followUps.sending)}
-                    className="rounded-lg p-1.5 text-text-secondary disabled:opacity-50">
-                    <PaperAirplaneIcon className="h-5 w-5" />
-                  </button>
-                </>
-              )}
-              {!followUpMode && (
-                  <button
-                    type="submit"
-                    aria-label={retrying ? "Retry message" : "Send message"}
-                    disabled={!currentPendingTool && !localCommand && (followUps.sending || attachmentsPending || (!retrying && !canSend))}
-                    className="shrink-0 rounded-lg p-1.5 text-text-secondary hover:text-text-primary transition"
-                  >
-                    <PaperAirplaneIcon className="h-5 w-5" />
-                  </button>
-              )}
-              </>
+                <button type="submit" aria-label={retrying ? "Retry message" : "Send message"}
+                  disabled={!currentPendingTool && !localCommand && (followUps.sending || attachmentsPending ||
+                    (followUpMode ? !hasDraft : !retrying && !canSend))}
+                  className="shrink-0 rounded-lg p-1.5 text-text-secondary hover:text-text-primary transition disabled:opacity-50">
+                  <PaperAirplaneIcon className="h-5 w-5" />
+                </button>
               )}
             </div>
           </div>

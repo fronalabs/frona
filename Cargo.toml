@@ -29,8 +29,3 @@ cedar-policy = { version = "4", features = ["partial-eval"] }
 # Git-only because the Signal client is not published on crates.io.
 presage = { git = "https://github.com/whisperfish/presage", rev = "81815abf15f7c7efe476f7476481a86171cd2e40" }
 presage-store-sqlite = { git = "https://github.com/whisperfish/presage", rev = "81815abf15f7c7efe476f7476481a86171cd2e40" }
-
-[patch.crates-io]
-# Forces a single libsqlite3-sys across the graph: wa-rs's diesel wants 0.37
-# while presage-store-sqlite pins 0.36, and `links = "sqlite3"` cannot duplicate.
-libsqlite3-sys = { version = "0.36.0", git = "https://github.com/whisperfish/rusqlite", rev = "2a42b3354c9194700d08aa070f70a131a470e7dc" }

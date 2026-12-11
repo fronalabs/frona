@@ -27,8 +27,8 @@ bon = "3"
 moka = { version = "0.12", features = ["future", "sync"] }
 cedar-policy = { version = "4", features = ["partial-eval"] }
 # Git-only because the Signal client is not published on crates.io.
-presage = { git = "https://github.com/whisperfish/presage", rev = "17337b09ccfcbf8f07a752bb8d1047758e470611" }
-presage-store-sqlite = { git = "https://github.com/whisperfish/presage", rev = "17337b09ccfcbf8f07a752bb8d1047758e470611" }
+presage = { git = "https://github.com/whisperfish/presage", rev = "81815abf15f7c7efe476f7476481a86171cd2e40" }
+presage-store-sqlite = { git = "https://github.com/whisperfish/presage", rev = "81815abf15f7c7efe476f7476481a86171cd2e40" }
 
 [patch.crates-io]
 # Forces a single libsqlite3-sys across the graph: wa-rs's diesel wants 0.37

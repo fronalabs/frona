@@ -12,3 +12,4 @@ libssl-dev=3.0.22-1~deb12u2
 libclang-dev=1:14.0-55.7~deb12u1
 # presage's transitive proto build-scripts.
 protobuf-compiler=3.21.12-3+deb12u1
+libprotobuf-dev=3.21.12-3+deb12u1

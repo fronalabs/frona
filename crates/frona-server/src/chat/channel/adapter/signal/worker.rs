@@ -274,9 +274,6 @@ async fn run(
                         signals.connected();
                         tracing::info!(channel_id = %channel_id, "Signal backlog drained - ready to send");
                     }
-                    Some(Received::Contacts { .. }) => {
-                        tracing::info!(channel_id = %channel_id, "Signal contacts sync received");
-                    }
                     Some(Received::DecryptionError(_)) => {
                         tracing::warn!(channel_id = %channel_id, "Signal message decryption failed");
                     }

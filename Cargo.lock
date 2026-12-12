@@ -3397,7 +3397,7 @@ dependencies = [
 
 [[package]]
 name = "frona-api-types"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3405,7 +3405,7 @@ dependencies = [
 
 [[package]]
 name = "frona-browser"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "chromiumoxide",
  "futures",
@@ -3425,7 +3425,7 @@ dependencies = [
 
 [[package]]
 name = "frona-cli-mcp"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "clap",
  "frona-api-types",
@@ -3588,7 +3588,7 @@ dependencies = [
 
 [[package]]
 name = "frona-server"
-version = "2026.11.0"
+version = "2026.12.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "agent-skills",

@@ -3439,7 +3439,7 @@ dependencies = [
 
 [[package]]
 name = "frona-derive"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "heck 0.5.0",
@@ -3451,7 +3451,7 @@ dependencies = [
 
 [[package]]
 name = "frona-harness"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "approx",
  "async-trait",
@@ -3505,7 +3505,7 @@ dependencies = [
 
 [[package]]
 name = "frona-model-catalog"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arc-swap",
  "chrono",
@@ -3536,7 +3536,7 @@ dependencies = [
 
 [[package]]
 name = "frona-pkm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3711,7 +3711,7 @@ dependencies = [
 
 [[package]]
 name = "frona-text"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ignore",
  "minijinja",

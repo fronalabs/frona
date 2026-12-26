@@ -388,6 +388,90 @@ impl SearchProvider for FirecrawlProvider {
     }
 }
 
+pub const TINYFISH_CLIENT_NAME: &str = "frona";
+/// TinySearch answers one page of up to 10 results per request.
+const TINYFISH_MAX_RESULTS: usize = 10;
+/// TinySearch rejects queries longer than 2,000 characters.
+const TINYFISH_MAX_QUERY_CHARS: usize = 2000;
+
+/// TinySearch, TinyFish's web search API. Requires an API key.
+pub struct TinyfishProvider {
+    client: reqwest::Client,
+    api_key: String,
+}
+
+impl TinyfishProvider {
+    pub fn new(client: reqwest::Client, api_key: String) -> Self {
+        Self { client, api_key }
+    }
+
+    fn request(&self, query: &str) -> reqwest::RequestBuilder {
+        let query: String = query.chars().take(TINYFISH_MAX_QUERY_CHARS).collect();
+        self.client
+            .get("https://api.search.tinyfish.ai/")
+            .header("X-API-Key", self.api_key.trim())
+            .header("X-TF-Client-Name", TINYFISH_CLIENT_NAME)
+            .query(&[("query", query)])
+    }
+}
+
+#[derive(Deserialize)]
+struct TinyfishResponse {
+    #[serde(default)]
+    results: Vec<TinyfishResult>,
+}
+
+#[derive(Deserialize)]
+struct TinyfishResult {
+    #[serde(default)]
+    title: Option<String>,
+    url: String,
+    #[serde(default)]
+    snippet: Option<String>,
+}
+
+impl From<TinyfishResult> for SearchResult {
+    fn from(r: TinyfishResult) -> Self {
+        SearchResult {
+            title: r.title.unwrap_or_default(),
+            url: r.url,
+            snippet: r.snippet.unwrap_or_default(),
+        }
+    }
+}
+
+#[async_trait]
+impl SearchProvider for TinyfishProvider {
+    async fn search(&self, query: &str, max_results: usize) -> Result<Vec<SearchResult>, AppError> {
+        let resp = self
+            .request(query)
+            .send()
+            .await
+            .map_err(|e| AppError::Tool(format!("TinySearch request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(AppError::Http {
+                status: status.as_u16(),
+                message: text,
+            });
+        }
+
+        let data: TinyfishResponse = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Tool(format!("TinySearch parse error: {e}")))?;
+
+        Ok(data
+            .results
+            .into_iter()
+            .take(max_results.min(TINYFISH_MAX_RESULTS))
+            .map(SearchResult::from)
+            .collect())
+    }
+}
+
 pub struct BraveProvider {
     client: reqwest::Client,
     api_key: String,
@@ -566,8 +650,9 @@ impl WebSearchTool {
                  - KEENABLE_API_KEY (for Keenable search; or set FRONA_SEARCH_PROVIDER=keenable to use it key-free)\n\
                  - YDC_API_KEY (for You.com search; or set FRONA_SEARCH_PROVIDER=youcom to use it key-free)\n\
                  - FIRECRAWL_API_KEY (for Firecrawl search)\n\
+                 - TINYFISH_API_KEY (for TinySearch)\n\
                  - FRONA_SEARCH_SEARXNG_BASE_URL (for SearXNG, e.g. http://localhost:3400)\n\
-                 You can also set FRONA_SEARCH_PROVIDER explicitly to: tavily, brave, keenable, youcom, firecrawl, or searxng"
+                 You can also set FRONA_SEARCH_PROVIDER explicitly to: tavily, brave, keenable, youcom, firecrawl, tinyfish, or searxng"
                     .into(),
             )
         })?;
@@ -626,6 +711,10 @@ pub fn create_search_provider(
                 let api_key = env::var("FIRECRAWL_API_KEY").ok()?;
                 Some(Arc::new(FirecrawlProvider::new(http, api_key)))
             }
+            "tinyfish" | "tinysearch" => {
+                let api_key = env::var("TINYFISH_API_KEY").ok()?;
+                Some(Arc::new(TinyfishProvider::new(http, api_key)))
+            }
             "searxng" => {
                 let base_url = settings.searxng_base_url.clone()?;
                 Some(Arc::new(SearxngProvider::new(http, base_url)))
@@ -651,6 +740,9 @@ pub fn create_search_provider(
     }
     if let Ok(api_key) = env::var("FIRECRAWL_API_KEY") {
         return Some(Arc::new(FirecrawlProvider::new(http, api_key)));
+    }
+    if let Ok(api_key) = env::var("TINYFISH_API_KEY") {
+        return Some(Arc::new(TinyfishProvider::new(http, api_key)));
     }
     if let Some(base_url) = settings.searxng_base_url.clone() {
         return Some(Arc::new(SearxngProvider::new(http, base_url)));
@@ -984,6 +1076,51 @@ mod tests {
         assert_eq!(mapped[1].snippet, "");
         let empty: FirecrawlResponse = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(empty.data.web.is_empty());
+    }
+
+    #[test]
+    fn tinyfish_request_sends_key_client_name_and_query() {
+        let provider = TinyfishProvider::new(reqwest::Client::new(), " tf-k ".into());
+        let req = provider.request("rust lang").build().unwrap();
+        assert_eq!(req.method(), reqwest::Method::GET);
+        assert_eq!(req.url().host_str(), Some("api.search.tinyfish.ai"));
+        assert_eq!(req.url().path(), "/");
+        assert_eq!(req.headers()["X-API-Key"], "tf-k");
+        assert_eq!(req.headers()["X-TF-Client-Name"], TINYFISH_CLIENT_NAME);
+        let pairs: Vec<(String, String)> = req
+            .url()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(pairs, vec![("query".to_string(), "rust lang".to_string())]);
+    }
+
+    #[test]
+    fn tinyfish_query_is_cut_to_two_thousand_characters() {
+        let provider = TinyfishProvider::new(reqwest::Client::new(), "tf-k".into());
+        let req = provider.request(&"é".repeat(2500)).build().unwrap();
+        let (_, query) = req.url().query_pairs().find(|(k, _)| k == "query").unwrap();
+        assert_eq!(query.chars().count(), 2000);
+    }
+
+    #[test]
+    fn tinyfish_response_maps_results() {
+        let data: TinyfishResponse = serde_json::from_value(serde_json::json!({
+            "query": "rust",
+            "results": [
+                { "position": 1, "site_name": "a", "title": "A", "url": "https://a", "snippet": "S", "date": "Jul 17, 2026" },
+                { "position": 2, "title": null, "url": "https://b", "snippet": null }
+            ]
+        }))
+        .unwrap();
+        let mapped: Vec<SearchResult> = data.results.into_iter().map(SearchResult::from).collect();
+        assert_eq!(mapped[0].title, "A");
+        assert_eq!(mapped[0].snippet, "S");
+        assert_eq!(mapped[1].title, "");
+        assert_eq!(mapped[1].url, "https://b");
+        assert_eq!(mapped[1].snippet, "");
+        let empty: TinyfishResponse = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(empty.results.is_empty());
     }
 
     #[test]

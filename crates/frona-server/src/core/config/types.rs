@@ -365,7 +365,7 @@ impl BrowserConfig {
 #[serde(default)]
 pub struct SearchConfig {
     #[schemars(
-        description = "Search provider (searxng, tavily, brave, keenable, youcom, or firecrawl)."
+        description = "Search provider (searxng, tavily, brave, keenable, youcom, firecrawl, or tinyfish)."
     )]
     pub provider: Option<String>,
     #[schemars(description = "Base URL for SearXNG instance.")]

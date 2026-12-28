@@ -388,6 +388,143 @@ impl SearchProvider for FirecrawlProvider {
     }
 }
 
+/// The `error` text SearchApi sends when Google has nothing for the query.
+const SEARCHAPI_NO_RESULTS: &str = "Google didn't return any results.";
+
+/// SearchApi Google search. Requires an API key.
+pub struct SearchApiProvider {
+    client: reqwest::Client,
+    api_key: String,
+}
+
+impl SearchApiProvider {
+    pub fn new(client: reqwest::Client, api_key: String) -> Self {
+        Self { client, api_key }
+    }
+
+    fn request(&self, query: &str) -> Result<reqwest::RequestBuilder, AppError> {
+        let api_key = self.api_key.trim();
+        if api_key.is_empty() || !api_key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(AppError::Tool(
+                "SEARCHAPI_API_KEY is empty or has characters an HTTP header cannot carry".into(),
+            ));
+        }
+        Ok(self
+            .client
+            .get("https://www.searchapi.io/api/v1/search")
+            .bearer_auth(api_key)
+            .query(&[("engine", "google"), ("q", query)]))
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchApiResponse {
+    #[serde(default)]
+    search_metadata: Option<SearchApiMetadata>,
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default)]
+    organic_results: Option<Vec<SearchApiResult>>,
+}
+
+#[derive(Deserialize)]
+struct SearchApiMetadata {
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SearchApiResult {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    link: Option<String>,
+    #[serde(default)]
+    snippet: Option<String>,
+    #[serde(default)]
+    domain: Option<String>,
+}
+
+impl SearchApiResponse {
+    fn into_results(self, max_results: usize) -> Result<Vec<SearchResult>, AppError> {
+        let status = self.search_metadata.and_then(|m| m.status);
+        if status.as_deref() != Some("Success") {
+            return Err(AppError::Tool(
+                "SearchApi did not complete the search".into(),
+            ));
+        }
+        match self.error {
+            Some(error) if error.as_str() == Some(SEARCHAPI_NO_RESULTS) => return Ok(Vec::new()),
+            Some(_) => return Err(AppError::Tool("SearchApi reported a failed search".into())),
+            None => {}
+        }
+        // A finished search without organic results has no list at all.
+        let rows = self.organic_results.unwrap_or_default();
+        let had_rows = !rows.is_empty();
+        let mut results: Vec<SearchResult> = rows
+            .into_iter()
+            .filter_map(SearchApiResult::into_result)
+            .collect();
+        if had_rows && results.is_empty() {
+            return Err(AppError::Tool(
+                "SearchApi returned results without links".into(),
+            ));
+        }
+        results.truncate(max_results);
+        Ok(results)
+    }
+}
+
+impl SearchApiResult {
+    fn into_result(self) -> Option<SearchResult> {
+        let url = self.link.filter(|link| !link.trim().is_empty())?;
+        let mut title = self.title.unwrap_or_default();
+        // A Google redirect hides the publisher, so name the site in the title.
+        if let Some(site) = self.domain.filter(|site| !site.trim().is_empty())
+            && is_google_redirect(&url)
+        {
+            title = format!("{title} ({site})");
+        }
+        Some(SearchResult {
+            title,
+            url,
+            snippet: self.snippet.unwrap_or_default(),
+        })
+    }
+}
+
+fn is_google_redirect(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        matches!(u.host_str(), Some("google.com" | "www.google.com"))
+            && matches!(u.path(), "/goto" | "/url")
+    })
+}
+
+#[async_trait]
+impl SearchProvider for SearchApiProvider {
+    async fn search(&self, query: &str, max_results: usize) -> Result<Vec<SearchResult>, AppError> {
+        let resp = self
+            .request(query)?
+            .send()
+            .await
+            .map_err(|e| AppError::Tool(format!("SearchApi request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(AppError::Http {
+                status: resp.status().as_u16(),
+                message: "SearchApi request failed".into(),
+            });
+        }
+
+        let data: SearchApiResponse = resp
+            .json()
+            .await
+            .map_err(|e| AppError::Tool(format!("SearchApi parse error: {e}")))?;
+
+        data.into_results(max_results)
+    }
+}
+
 pub struct BraveProvider {
     client: reqwest::Client,
     api_key: String,
@@ -566,8 +703,9 @@ impl WebSearchTool {
                  - KEENABLE_API_KEY (for Keenable search; or set FRONA_SEARCH_PROVIDER=keenable to use it key-free)\n\
                  - YDC_API_KEY (for You.com search; or set FRONA_SEARCH_PROVIDER=youcom to use it key-free)\n\
                  - FIRECRAWL_API_KEY (for Firecrawl search)\n\
+                 - SEARCHAPI_API_KEY (for SearchApi search)\n\
                  - FRONA_SEARCH_SEARXNG_BASE_URL (for SearXNG, e.g. http://localhost:3400)\n\
-                 You can also set FRONA_SEARCH_PROVIDER explicitly to: tavily, brave, keenable, youcom, firecrawl, or searxng"
+                 You can also set FRONA_SEARCH_PROVIDER explicitly to: tavily, brave, keenable, youcom, firecrawl, searchapi, or searxng"
                     .into(),
             )
         })?;
@@ -626,6 +764,10 @@ pub fn create_search_provider(
                 let api_key = env::var("FIRECRAWL_API_KEY").ok()?;
                 Some(Arc::new(FirecrawlProvider::new(http, api_key)))
             }
+            "searchapi" => {
+                let api_key = env::var("SEARCHAPI_API_KEY").ok()?;
+                Some(Arc::new(SearchApiProvider::new(http, api_key)))
+            }
             "searxng" => {
                 let base_url = settings.searxng_base_url.clone()?;
                 Some(Arc::new(SearxngProvider::new(http, base_url)))
@@ -654,6 +796,9 @@ pub fn create_search_provider(
     }
     if let Some(base_url) = settings.searxng_base_url.clone() {
         return Some(Arc::new(SearxngProvider::new(http, base_url)));
+    }
+    if let Ok(api_key) = env::var("SEARCHAPI_API_KEY") {
+        return Some(Arc::new(SearchApiProvider::new(http, api_key)));
     }
 
     None
@@ -984,6 +1129,85 @@ mod tests {
         assert_eq!(mapped[1].snippet, "");
         let empty: FirecrawlResponse = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(empty.data.web.is_empty());
+    }
+
+    #[test]
+    fn searchapi_request_sends_the_key_only_in_the_header() {
+        let provider = SearchApiProvider::new(reqwest::Client::new(), " sa-k ".into());
+        let req = provider.request("rust & async").unwrap().build().unwrap();
+        assert_eq!(req.method(), reqwest::Method::GET);
+        assert_eq!(
+            req.url().as_str(),
+            "https://www.searchapi.io/api/v1/search?engine=google&q=rust+%26+async"
+        );
+        assert_eq!(req.headers()["Authorization"], "Bearer sa-k");
+
+        for bad in ["", "sa\nk", "sa-ké"] {
+            let provider = SearchApiProvider::new(reqwest::Client::new(), bad.into());
+            let msg = provider.request("rust").unwrap_err().to_string();
+            assert!(msg.contains("SEARCHAPI_API_KEY"));
+            assert!(bad.is_empty() || !msg.contains(bad));
+        }
+    }
+
+    fn searchapi_results(body: Value, max_results: usize) -> Result<Vec<SearchResult>, AppError> {
+        serde_json::from_value::<SearchApiResponse>(body)
+            .unwrap()
+            .into_results(max_results)
+    }
+
+    #[test]
+    fn searchapi_response_names_the_site_and_drops_inline_images() {
+        let image = "data:image/png;base64,AAAA";
+        let body = serde_json::json!({
+            "search_metadata": { "status": "Success" },
+            "knowledge_graph": { "image": image },
+            "organic_results": [
+                { "title": "A", "link": "https://a.example/", "domain": "a.example", "snippet": "S",
+                  "favicon": image, "thumbnail": image, "sitelinks": { "inline": [{ "image": image }] } },
+                { "title": "B", "link": "https://www.google.com/goto?url=x", "domain": "b.example" },
+                { "title": "C", "link": "https://www.google.com/goto?url=y", "snippet": null },
+                { "title": "no link" },
+                { "title": "D", "link": "https://www.google.com/maps", "domain": "google.com" }
+            ]
+        });
+        let results = searchapi_results(body.clone(), 20).unwrap();
+        let titles: Vec<&str> = results.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["A", "B (b.example)", "C", "D"]);
+        assert_eq!(results[0].snippet, "S");
+        assert_eq!(results[1].url, "https://www.google.com/goto?url=x");
+        assert_eq!(results[2].snippet, "");
+        for r in &results {
+            assert!(
+                ![&r.title, &r.url, &r.snippet]
+                    .iter()
+                    .any(|s| s.contains("data:image"))
+            );
+        }
+        assert_eq!(searchapi_results(body, 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn searchapi_response_tells_no_results_from_failures() {
+        let ok = serde_json::json!({ "status": "Success" });
+        for empty in [
+            serde_json::json!({ "search_metadata": ok, "error": SEARCHAPI_NO_RESULTS }),
+            serde_json::json!({ "search_metadata": ok }),
+            serde_json::json!({ "search_metadata": ok, "organic_results": [] }),
+        ] {
+            assert!(searchapi_results(empty, 5).unwrap().is_empty());
+        }
+        for failed in [
+            serde_json::json!({ "error": SEARCHAPI_NO_RESULTS }),
+            serde_json::json!({ "search_metadata": ok, "error": "detail", "organic_results": [{ "link": "https://a" }] }),
+            serde_json::json!({ "search_metadata": { "status": "Processing" }, "organic_results": [] }),
+            serde_json::json!({ "search_metadata": {} }),
+            serde_json::json!({}),
+            serde_json::json!({ "search_metadata": ok, "organic_results": [{ "title": "x" }] }),
+        ] {
+            let msg = searchapi_results(failed, 5).unwrap_err().to_string();
+            assert!(msg.contains("SearchApi") && !msg.contains("detail"));
+        }
     }
 
     #[test]

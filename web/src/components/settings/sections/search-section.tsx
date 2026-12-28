@@ -16,6 +16,7 @@ const searchProviders = [
   { value: "keenable", label: "Keenable" },
   { value: "youcom", label: "You.com" },
   { value: "firecrawl", label: "Firecrawl" },
+  { value: "searchapi", label: "SearchApi" },
 ];
 
 function inferProvider(search: SearchConfig): string | null {
